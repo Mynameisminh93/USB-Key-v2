@@ -162,7 +162,8 @@ class USBKeyMonitor:
         connected_ids = {d.device_id for d in connected}
         self._seen_unregistered.intersection_update(connected_ids)
 
-        valid_res, all_results = self.engine.scan_devices(connected)
+        quorum_met, valid_results, all_results = self.engine.check_quorum(connected)
+        valid_res = valid_results[0] if quorum_met and valid_results else None
 
         # 1. Handle any attack detections immediately (device is already auto-revoked & ignored)
         for res in all_results:
@@ -170,11 +171,15 @@ class USBKeyMonitor:
                 logger.error("SECURITY ATTACK DETECTED on %s: %s", res.device.device_id, res.reason)
                 self._lockdown(res.reason, device_id=res.device.device_id, alert=True)
 
-        # 2. Enforce presence of an authorized USB key
-        if valid_res is None:
+        # 2. Enforce M-of-N quorum presence of authorized USB keys
+        if not quorum_met or valid_res is None:
             if self.is_unlocked:
-                logger.info("Authorized USB key removed. Force-dismounting VeraCrypt and locking workstation.")
-                self._lockdown("Authorized USB key removed", alert=False)
+                logger.info(
+                    "USB key quorum not met (%d/%d). Force-dismounting VeraCrypt and locking workstation.",
+                    len(valid_results),
+                    self.store.quorum_required,
+                )
+                self._lockdown("Authorized USB key quorum lost", alert=False)
             return
 
         # 3. Valid USB key is present — authenticate if currently locked
@@ -246,6 +251,8 @@ class USBKeyMonitor:
 
 def main() -> None:
     headless = "--headless" in sys.argv
+    if "--portable" in sys.argv:
+        os.environ["USBKEY_PORTABLE"] = "1"
     monitor = USBKeyMonitor(headless=headless)
     monitor.run()
 

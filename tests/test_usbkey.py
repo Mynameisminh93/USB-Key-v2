@@ -390,6 +390,101 @@ class TestUSBKeyV2(unittest.TestCase):
             dispatcher.dispatch_intrusion_alert("Attack", "Tampered keyfile", device_id="DEV-1", async_send=False)
             mock_post.assert_called_once()
 
+    def test_password_vault_and_file_locker(self) -> None:
+        from usbkey_core.vault_locker import FileLocker, PasswordVault
+
+        store_data = os.path.join(self.tmp.name, "usb_store_data")
+        vault = PasswordVault(store_data, self.store.master_secret)
+        rec = vault.add_entry("facebook.com", "user@example.com", "S3cur3P@ss!", notes="2FA on USB")
+        loaded = vault.get_entry(rec["entry_id"])
+        self.assertIsNotNone(loaded)
+        self.assertEqual(loaded["password"], "S3cur3P@ss!")
+        self.assertEqual(loaded["notes"], "2FA on USB")
+
+        # File Locker encrypt & decrypt + tamper rejection
+        src = os.path.join(self.tmp.name, "secret_doc.txt")
+        with open(src, "wb") as fh:
+            fh.write(b"Confidential document payload 1234567890")
+        locker = FileLocker(store_data, self.store.master_secret)
+        enc_path = locker.encrypt_file(src)
+        self.assertTrue(enc_path.startswith(os.path.join(store_data, "locker")))
+
+        dec_path = os.path.join(self.tmp.name, "restored_doc.txt")
+        locker.decrypt_file(enc_path, dec_path)
+        with open(dec_path, "rb") as fh:
+            self.assertEqual(fh.read(), b"Confidential document payload 1234567890")
+
+        # Tamper last byte -> decryption must reject
+        with open(enc_path, "rb") as fh:
+            raw = bytearray(fh.read())
+        raw[-1] ^= 0xFF
+        with open(enc_path, "wb") as fh:
+            fh.write(raw)
+        with self.assertRaises(ValueError):
+            locker.decrypt_file(enc_path, dec_path)
+
+    def test_i18n_portable_quorum_and_updater(self) -> None:
+        from usbkey_core.i18n import Translator
+        from usbkey_core.updater import (
+            check_app_update,
+            compute_sha256,
+            parse_semver,
+            pick_veracrypt_asset_for_os,
+            verify_file_sha256,
+        )
+
+        # EN/VI Translator
+        tr = Translator("en")
+        self.assertIn("Dashboard", tr.t("app_title"))
+        tr.toggle()
+        self.assertEqual(tr.lang, "vi")
+        self.assertIn("Bảng Điều Khiển", tr.t("app_title"))
+
+        # Portable zero-trace mode stores config strictly inside USB drive
+        usb_drive = os.path.join(self.tmp.name, "portable_usb")
+        os.makedirs(usb_drive, exist_ok=True)
+        pstore = ConfigStore(portable_drive=usb_drive)
+        self.assertTrue(pstore.portable_mode)
+        self.assertTrue(pstore.config_path.startswith(os.path.join(usb_drive, "USBKeyStorage", ".portable_config")))
+
+        # M-of-N Quorum (2-of-N requires 2 valid USB keys simultaneously)
+        usb1 = self._make_usb(10)
+        usb2 = self._make_usb(11)
+        self.engine.enroll_device(usb1, is_unlocked=True, hold_timer=self._completed_hold_timer())
+        self.engine.enroll_device(usb2, is_unlocked=True, hold_timer=self._completed_hold_timer())
+        self.store.set_quorum_required(2)
+
+        met_one, valid_one, _ = self.engine.check_quorum([usb1])
+        self.assertFalse(met_one)
+        self.assertEqual(len(valid_one), 1)
+
+        met_two, valid_two, _ = self.engine.check_quorum([usb1, usb2])
+        self.assertTrue(met_two)
+        self.assertEqual(len(valid_two), 2)
+
+        # Auto-Updater semver, VeraCrypt asset picker & SHA-256 verification
+        self.assertGreater(parse_semver("v2.3.0"), parse_semver("2.2.0"))
+        with patch(
+            "usbkey_core.updater.fetch_latest_github_release",
+            return_value={"tag_name": "v2.5.0", "html_url": "https://github.com/Mynameisminh93/USB-Key-v2/releases", "assets": []},
+        ):
+            info = check_app_update(current_version="2.2.0")
+            self.assertTrue(info.update_available)
+            self.assertEqual(info.tag_name, "v2.5.0")
+
+        asset = pick_veracrypt_asset_for_os(
+            [{"name": "VeraCrypt_Setup_x64_1.26.14.exe"}, {"name": "VeraCrypt_1.26.14.dmg"}],
+            system="Windows",
+        )
+        self.assertEqual(asset["name"], "VeraCrypt_Setup_x64_1.26.14.exe")
+
+        sample = os.path.join(self.tmp.name, "bin.dat")
+        with open(sample, "wb") as fh:
+            fh.write(b"veracrypt-binary-test")
+        digest = compute_sha256(sample)
+        self.assertTrue(verify_file_sha256(sample, digest))
+        self.assertFalse(verify_file_sha256(sample, "0" * 64))
+
 
 if __name__ == "__main__":
     unittest.main()

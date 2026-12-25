@@ -1,5 +1,8 @@
 name: Test and Build Windows .exe Installer
 
+permissions:
+  contents: write
+
 on:
   push:
     branches: [ main ]

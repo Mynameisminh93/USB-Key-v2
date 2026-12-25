@@ -1,18 +1,23 @@
-"""Modern Desktop GUI Dashboard for USB-Key v2.1 (Windows, Linux, macOS).
+"""Modern Desktop GUI Dashboard for USB-Key v2.2 (Windows, Linux, macOS).
 
 Tabs:
-1. Devices (up to 10 authorized USB keys + revoked blocklist + 15s Enter-hold enrollment)
+1. Devices (up to 10 authorized USB keys + revoked blocklist + 15s Enter-hold enrollment + M-of-N Quorum)
 2. Drive Storage & VeraCrypt (odd/even GB visualizer, 256-char password, Windows Hello mount/dismount)
-3. Keys, SSH & Recovery (Facebook/Google/GitHub TOTP + 20s clipboard auto-clear, Ed25519 SSH, backup sync, recovery sheet)
-4. Security, Duress & Alerts (live attack log, Duress PIN, inactivity timeout, Discord/Telegram webhooks, Dark/Light theme)
+3. Vault & File Locker (built-in Password Manager + drag/select File Encrypt/Decrypt inside USB store_data/)
+4. Keys, SSH & Recovery (Facebook/Google/GitHub TOTP + 20s clipboard auto-clear, Ed25519 SSH, backup sync, recovery sheet)
+5. Security, Updates & Alerts (live attack log, Duress PIN, Discord/Telegram webhooks, Auto-Updater, Verified VeraCrypt Downloader)
+
+Supports English & Vietnamese (EN/VI) toggle, Dark/Light theme, and --portable Zero-Trace Mode.
 """
 
 from __future__ import annotations
 
 import os
+import sys
 import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog, ttk
-from typing import Dict
+from typing import Dict, Optional
+import webbrowser
 
 from usbkey_core import ENROLL_HOLD_SECONDS, MAX_DEVICES, __version__
 from usbkey_core.alerts import AlertDispatcher
@@ -25,11 +30,19 @@ from usbkey_core.drive_storage import (
 )
 from usbkey_core.fido_ssh import PasskeyManager, SSHKeyAgentBridge
 from usbkey_core.hardening import DuressPinManager, copy_with_auto_clear
+from usbkey_core.i18n import Translator
 from usbkey_core.platform_usb import list_usb_devices
 from usbkey_core.recovery import RecoveryManager
 from usbkey_core.security import SecurityEngine
 from usbkey_core.storage import ConfigStore
 from usbkey_core.ui import prompt_hold_enter_to_enroll
+from usbkey_core.updater import (
+    check_app_update,
+    download_and_verify,
+    fetch_latest_veracrypt_release,
+    pick_veracrypt_asset_for_os,
+)
+from usbkey_core.vault_locker import FileLocker, PasswordVault
 from usbkey_core.windows_hello import WindowsHelloBridge
 
 THEMES: Dict[str, Dict[str, str]] = {
@@ -57,9 +70,10 @@ THEMES: Dict[str, Dict[str, str]] = {
 
 
 class USBKeyDashboard(tk.Tk):
-    def __init__(self, store: ConfigStore | None = None) -> None:
+    def __init__(self, store: Optional[ConfigStore] = None) -> None:
         super().__init__()
         self.store = store or ConfigStore()
+        self.tr = Translator(self.store.data.get("language", "en"))
         self.engine = SecurityEngine(self.store)
         self.automount = AutoMountManager(self.store)
         self.recovery = RecoveryManager(self.store)
@@ -69,13 +83,14 @@ class USBKeyDashboard(tk.Tk):
         self.duress = DuressPinManager(self.store)
         self.theme_name = "dark"
 
-        self.title(f"USB-Key Security Dashboard v{__version__}")
-        self.geometry("940x640")
-        self.minsize(820, 560)
+        self.title(f"{self.tr.t('app_title')} v{__version__}")
+        self.geometry("980x660")
+        self.minsize(860, 580)
 
         self._build_header()
         self._build_tabs()
         self._apply_theme()
+        self._apply_language()
         self.refresh_all()
 
     def _c(self, key: str) -> str:
@@ -84,18 +99,17 @@ class USBKeyDashboard(tk.Tk):
     def _build_header(self) -> None:
         self.header = tk.Frame(self, height=54)
         self.header.pack(fill="x", padx=14, pady=(10, 6))
-        self.title_lbl = tk.Label(
-            self.header,
-            text=f"USB-Key v{__version__} — Hardware Security Dashboard",
-            font=("Helvetica", 15, "bold"),
-        )
+        self.title_lbl = tk.Label(self.header, text="", font=("Helvetica", 14, "bold"))
         self.title_lbl.pack(side="left")
 
         self.status_lbl = tk.Label(self.header, text="", font=("Helvetica", 10))
-        self.status_lbl.pack(side="left", padx=16)
+        self.status_lbl.pack(side="left", padx=14)
 
-        self.theme_btn = tk.Button(self.header, text="Toggle Light/Dark", command=self.toggle_theme, relief="flat", padx=10, pady=4)
-        self.theme_btn.pack(side="right")
+        self.theme_btn = tk.Button(self.header, text="", command=self.toggle_theme, relief="flat", padx=10, pady=4)
+        self.theme_btn.pack(side="right", padx=4)
+
+        self.lang_btn = tk.Button(self.header, text="", command=self.toggle_language, relief="flat", padx=10, pady=4)
+        self.lang_btn.pack(side="right", padx=4)
 
     def _build_tabs(self) -> None:
         self.notebook = ttk.Notebook(self)
@@ -103,29 +117,32 @@ class USBKeyDashboard(tk.Tk):
 
         self.tab_devices = tk.Frame(self.notebook)
         self.tab_storage = tk.Frame(self.notebook)
+        self.tab_vault = tk.Frame(self.notebook)
         self.tab_keys = tk.Frame(self.notebook)
         self.tab_security = tk.Frame(self.notebook)
 
-        self.notebook.add(self.tab_devices, text="  Devices (10)  ")
-        self.notebook.add(self.tab_storage, text="  Drive Storage & VeraCrypt  ")
-        self.notebook.add(self.tab_keys, text="  Keys, SSH & Recovery  ")
-        self.notebook.add(self.tab_security, text="  Security & Alerts  ")
+        self.notebook.add(self.tab_devices, text=self.tr.t("tab_devices"))
+        self.notebook.add(self.tab_storage, text=self.tr.t("tab_storage"))
+        self.notebook.add(self.tab_vault, text=self.tr.t("tab_vault"))
+        self.notebook.add(self.tab_keys, text=self.tr.t("tab_keys"))
+        self.notebook.add(self.tab_security, text=self.tr.t("tab_security"))
 
         self._build_devices_tab()
         self._build_storage_tab()
+        self._build_vault_tab()
         self._build_keys_tab()
         self._build_security_tab()
 
-    # --- Tab 1: Devices ---
+    # --- Tab 1: Devices & M-of-N Quorum ---
     def _build_devices_tab(self) -> None:
         cols = ("status", "label", "model", "device_id", "last_seen")
         self.dev_tree = ttk.Treeview(self.tab_devices, columns=cols, show="headings", height=16)
         for col, heading, width in (
-            ("status", "Status", 95),
+            ("status", "Status", 90),
             ("label", "Label", 140),
-            ("model", "Model", 180),
+            ("model", "Model", 170),
             ("device_id", "Device ID", 280),
-            ("last_seen", "Last Seen / Reason", 200),
+            ("last_seen", "Last Seen / Reason", 210),
         ):
             self.dev_tree.heading(col, text=heading)
             self.dev_tree.column(col, width=width)
@@ -133,10 +150,16 @@ class USBKeyDashboard(tk.Tk):
 
         bar = tk.Frame(self.tab_devices)
         bar.pack(fill="x", padx=12, pady=(0, 12))
-        tk.Button(bar, text="Refresh", command=self.refresh_devices, padx=10, pady=5).pack(side="left", padx=4)
-        tk.Button(bar, text="Enroll New USB (15s Enter Hold)", command=self.enroll_new_usb, bg="#2ea043", fg="white", relief="flat", padx=12, pady=5).pack(side="left", padx=4)
-        tk.Button(bar, text="Remove Selected", command=self.remove_selected_device, bg="#da3633", fg="white", relief="flat", padx=10, pady=5).pack(side="left", padx=4)
-        tk.Button(bar, text="Unrevoke Selected", command=self.unrevoke_selected_device, padx=10, pady=5).pack(side="left", padx=4)
+        self.btn_refresh = tk.Button(bar, text="", command=self.refresh_devices, padx=10, pady=5)
+        self.btn_refresh.pack(side="left", padx=4)
+        self.btn_enroll = tk.Button(bar, text="", command=self.enroll_new_usb, bg="#2ea043", fg="white", relief="flat", padx=12, pady=5)
+        self.btn_enroll.pack(side="left", padx=4)
+        self.btn_remove = tk.Button(bar, text="", command=self.remove_selected_device, bg="#da3633", fg="white", relief="flat", padx=10, pady=5)
+        self.btn_remove.pack(side="left", padx=4)
+        self.btn_unrevoke = tk.Button(bar, text="", command=self.unrevoke_selected_device, padx=10, pady=5)
+        self.btn_unrevoke.pack(side="left", padx=4)
+        self.btn_quorum = tk.Button(bar, text="", command=self.set_quorum_gui, bg="#2f81f7", fg="white", relief="flat", padx=10, pady=5)
+        self.btn_quorum.pack(side="right", padx=4)
 
     # --- Tab 2: Drive Storage & VeraCrypt ---
     def _build_storage_tab(self) -> None:
@@ -165,7 +188,33 @@ class USBKeyDashboard(tk.Tk):
         tk.Button(actions, text="Mount All (Windows Hello)", command=self.mount_all_volumes, bg="#2f81f7", fg="white", relief="flat", padx=12, pady=6).pack(side="left", padx=4)
         tk.Button(actions, text="Force Dismount All", command=self.dismount_all_volumes, bg="#da3633", fg="white", relief="flat", padx=12, pady=6).pack(side="left", padx=4)
 
-    # --- Tab 3: Keys, SSH & Recovery ---
+    # --- Tab 3: Built-in Password Vault & Encrypted File Locker ---
+    def _build_vault_tab(self) -> None:
+        top = tk.Frame(self.tab_vault)
+        top.pack(fill="x", padx=12, pady=8)
+        tk.Label(top, text="USB store_data Folder:").pack(side="left")
+        self.vault_dir_var = tk.StringVar(value=os.path.join(self.store.config_dir, "store_data"))
+        tk.Entry(top, textvariable=self.vault_dir_var, width=48).pack(side="left", padx=8)
+        tk.Button(top, text="Select USB store_data...", command=self._browse_vault_dir).pack(side="left", padx=4)
+
+        self.pw_tree = ttk.Treeview(self.tab_vault, columns=("site", "username", "entry_id"), show="headings", height=11)
+        for col, title, w in (("site", "Website / App", 240), ("username", "Username / Email", 260), ("entry_id", "Entry ID", 180)):
+            self.pw_tree.heading(col, text=title)
+            self.pw_tree.column(col, width=w)
+        self.pw_tree.pack(fill="both", expand=True, padx=12, pady=6)
+
+        bar = tk.Frame(self.tab_vault)
+        bar.pack(fill="x", padx=12, pady=(4, 12))
+        self.btn_add_pw = tk.Button(bar, text="", command=self.add_password_gui, bg="#2f81f7", fg="white", relief="flat", padx=10, pady=5)
+        self.btn_add_pw.pack(side="left", padx=4)
+        self.btn_copy_pw = tk.Button(bar, text="", command=self.copy_password_gui, bg="#2ea043", fg="white", relief="flat", padx=10, pady=5)
+        self.btn_copy_pw.pack(side="left", padx=4)
+        self.btn_enc_file = tk.Button(bar, text="", command=self.encrypt_file_gui, bg="#d29922", fg="white", relief="flat", padx=10, pady=5)
+        self.btn_enc_file.pack(side="left", padx=4)
+        self.btn_dec_file = tk.Button(bar, text="", command=self.decrypt_file_gui, padx=10, pady=5)
+        self.btn_dec_file.pack(side="left", padx=4)
+
+    # --- Tab 4: Keys, SSH & Recovery ---
     def _build_keys_tab(self) -> None:
         self.keys_tree = ttk.Treeview(self.tab_keys, columns=("provider", "label", "key_id"), show="headings", height=10)
         for col, title, w in (("provider", "Provider", 130), ("label", "Account Label", 240), ("key_id", "Key ID", 280)):
@@ -185,41 +234,78 @@ class USBKeyDashboard(tk.Tk):
         tk.Button(row2, text="Sync keys -> backup_keys", command=self.sync_backup_keys_gui, padx=10, pady=5).pack(side="left", padx=4)
         tk.Button(row2, text="Generate & Export Recovery Sheet (.html)", command=self.export_recovery_sheet_gui, bg="#d29922", fg="white", relief="flat", padx=12, pady=5).pack(side="left", padx=4)
 
-    # --- Tab 4: Security & Alerts ---
+    # --- Tab 5: Security, Updates & Alerts ---
     def _build_security_tab(self) -> None:
         controls = tk.Frame(self.tab_security)
         controls.pack(fill="x", padx=12, pady=10)
         tk.Button(controls, text="Set Duress PIN", command=self.set_duress_pin_gui, bg="#da3633", fg="white", relief="flat", padx=10, pady=5).pack(side="left", padx=4)
-        tk.Button(controls, text="Configure Webhook / Telegram Alerts", command=self.configure_alerts_gui, bg="#2f81f7", fg="white", relief="flat", padx=10, pady=5).pack(side="left", padx=4)
-        tk.Button(controls, text="Send Test Alert", command=self.send_test_alert, padx=10, pady=5).pack(side="left", padx=4)
+        tk.Button(controls, text="Configure Webhook / Telegram", command=self.configure_alerts_gui, bg="#2f81f7", fg="white", relief="flat", padx=10, pady=5).pack(side="left", padx=4)
+        self.btn_update = tk.Button(controls, text="", command=self.check_updates_gui, bg="#2ea043", fg="white", relief="flat", padx=10, pady=5)
+        self.btn_update.pack(side="left", padx=4)
+        self.btn_vc_dl = tk.Button(controls, text="", command=self.download_veracrypt_gui, padx=10, pady=5)
+        self.btn_vc_dl.pack(side="left", padx=4)
         tk.Button(controls, text="Refresh Log", command=self.refresh_log, padx=10, pady=5).pack(side="right", padx=4)
 
         self.log_text = tk.Text(self.tab_security, height=20, font=("Courier", 9), state="disabled")
         self.log_text.pack(fill="both", expand=True, padx=12, pady=(0, 12))
 
-    # --- Actions ---
+    # --- Theme & Language ---
     def _apply_theme(self) -> None:
         bg, fg = self._c("bg"), self._c("fg")
         self.configure(bg=bg)
         self.header.configure(bg=bg)
         self.title_lbl.configure(bg=bg, fg=fg)
         self.status_lbl.configure(bg=bg, fg=self._c("muted"))
-        for tab in (self.tab_devices, self.tab_storage, self.tab_keys, self.tab_security):
+        for tab in (self.tab_devices, self.tab_storage, self.tab_vault, self.tab_keys, self.tab_security):
             tab.configure(bg=bg)
         self.storage_canvas.configure(bg=self._c("panel"))
         self.storage_summary.configure(bg=bg, fg=fg)
         self.log_text.configure(bg=self._c("panel"), fg=fg)
 
+    def _apply_language(self) -> None:
+        self.title(f"{self.tr.t('app_title')} v{__version__}")
+        self.title_lbl.config(text=f"{self.tr.t('app_title')} v{__version__}")
+        self.theme_btn.config(text=self.tr.t("toggle_theme"))
+        self.lang_btn.config(text=self.tr.t("toggle_lang"))
+        self.notebook.tab(0, text=self.tr.t("tab_devices"))
+        self.notebook.tab(1, text=self.tr.t("tab_storage"))
+        self.notebook.tab(2, text=self.tr.t("tab_vault"))
+        self.notebook.tab(3, text=self.tr.t("tab_keys"))
+        self.notebook.tab(4, text=self.tr.t("tab_security"))
+        self.btn_refresh.config(text=self.tr.t("btn_refresh"))
+        self.btn_enroll.config(text=self.tr.t("btn_enroll"))
+        self.btn_remove.config(text=self.tr.t("btn_remove"))
+        self.btn_unrevoke.config(text=self.tr.t("btn_unrevoke"))
+        self.btn_quorum.config(text=self.tr.t("btn_set_quorum"))
+        self.btn_add_pw.config(text=self.tr.t("btn_add_pw"))
+        self.btn_copy_pw.config(text=self.tr.t("btn_copy_pw"))
+        self.btn_enc_file.config(text=self.tr.t("btn_encrypt_file"))
+        self.btn_dec_file.config(text=self.tr.t("btn_decrypt_file"))
+        self.btn_update.config(text=self.tr.t("btn_check_update"))
+        self.btn_vc_dl.config(text=self.tr.t("btn_get_veracrypt"))
+
     def toggle_theme(self) -> None:
         self.theme_name = "light" if self.theme_name == "dark" else "dark"
         self._apply_theme()
 
+    def toggle_language(self) -> None:
+        new_lang = self.tr.toggle()
+        self.store.data["language"] = new_lang
+        self.store.save()
+        self._apply_language()
+        self.refresh_all()
+
     def refresh_all(self) -> None:
-        self.status_lbl.config(text=f"Enrolled: {self.store.device_count()}/{MAX_DEVICES} | Revoked: {len(self.store.revoked_devices())}")
+        mode = self.tr.t("portable_on") if self.store.portable_mode else self.tr.t("portable_off")
+        self.status_lbl.config(
+            text=f"{mode} | Keys: {self.store.device_count()}/{MAX_DEVICES} | Quorum: {self.store.quorum_required}-of-N"
+        )
         self.refresh_devices()
+        self.refresh_passwords()
         self.refresh_keys()
         self.refresh_log()
 
+    # --- Device & Quorum Actions ---
     def refresh_devices(self) -> None:
         for item in self.dev_tree.get_children():
             self.dev_tree.delete(item)
@@ -260,6 +346,21 @@ class USBKeyDashboard(tk.Tk):
         if self.store.unrevoke_device(dev_id):
             self.refresh_all()
 
+    def set_quorum_gui(self) -> None:
+        val = simpledialog.askinteger(
+            "M-of-N Quorum",
+            f"How many authorized USB keys must be plugged in simultaneously? (1–{MAX_DEVICES}, e.g. 2 for Two-Key mode):",
+            initialvalue=self.store.quorum_required,
+            minvalue=1,
+            maxvalue=MAX_DEVICES,
+            parent=self,
+        )
+        if val is not None:
+            self.store.set_quorum_required(val)
+            self.refresh_all()
+            messagebox.showinfo("Quorum Updated", f"High-Security Quorum set to {val}-of-N keys.")
+
+    # --- Storage & VeraCrypt Actions ---
     def _browse_drive(self) -> None:
         path = filedialog.askdirectory(title="Select USB Drive")
         if path:
@@ -316,8 +417,9 @@ class USBKeyDashboard(tk.Tk):
             }
         )
         self.store.set_drive_storage(path, alloc.to_dict(), sealed, vols, hello_registered=WindowsHelloBridge.is_windows())
+        self.vault_dir_var.set(paths["store_data"])
         self.preview_storage_layout()
-        self.refresh_log()
+        self.refresh_all()
         messagebox.showinfo("Initialized", f"Drive-only layout & sealed 256-char VeraCrypt password saved for {path}.")
 
     def mount_all_volumes(self) -> None:
@@ -335,6 +437,72 @@ class USBKeyDashboard(tk.Tk):
         dismounted = self.automount.force_dismount_all(reason="gui_manual")
         messagebox.showinfo("VeraCrypt Dismount", f"Force-dismounted {len(dismounted)} volume(s).")
 
+    # --- Vault & File Locker Actions ---
+    def _browse_vault_dir(self) -> None:
+        d = filedialog.askdirectory(title="Select USB store_data Folder")
+        if d:
+            self.vault_dir_var.set(d)
+            self.refresh_passwords()
+
+    def _pw_vault(self) -> PasswordVault:
+        return PasswordVault(self.vault_dir_var.get().strip(), self.store.master_secret)
+
+    def refresh_passwords(self) -> None:
+        for item in self.pw_tree.get_children():
+            self.pw_tree.delete(item)
+        try:
+            for rec in self._pw_vault().list_entries():
+                self.pw_tree.insert("", "end", values=(rec["site"], rec["username"], rec["entry_id"]))
+        except Exception:
+            pass
+
+    def add_password_gui(self) -> None:
+        site = simpledialog.askstring("Site", "Website or App name:", parent=self)
+        if not site:
+            return
+        user = simpledialog.askstring("Username", "Username / Email:", parent=self) or ""
+        pw = simpledialog.askstring("Password", "Password:", show="*", parent=self)
+        if not pw:
+            return
+        self._pw_vault().add_entry(site, user, pw)
+        self.refresh_passwords()
+
+    def copy_password_gui(self) -> None:
+        sel = self.pw_tree.selection()
+        if not sel:
+            return
+        entry_id = self.pw_tree.item(sel[0])["values"][2]
+        entry = self._pw_vault().get_entry(entry_id)
+        if not entry:
+            messagebox.showerror("Error", "Could not decrypt password entry.")
+            return
+        copy_with_auto_clear(entry["password"], clear_after_seconds=20.0, tk_root=self)
+        messagebox.showinfo("Copied", f"Password for {entry['site']} copied! Clipboard will auto-clear in 20s.")
+
+    def encrypt_file_gui(self) -> None:
+        src = filedialog.askopenfilename(title="Select File to Encrypt into USB Locker")
+        if not src:
+            return
+        locker = FileLocker(self.vault_dir_var.get().strip(), self.store.master_secret)
+        out = locker.encrypt_file(src)
+        messagebox.showinfo("Encrypted", f"Encrypted file saved strictly inside USB locker:\n{out}")
+
+    def decrypt_file_gui(self) -> None:
+        enc = filedialog.askopenfilename(title="Select .usbkey_enc File to Decrypt", filetypes=[("USB-Key Encrypted", "*.usbkey_enc"), ("All", "*.*")])
+        if not enc:
+            return
+        default_name = os.path.basename(enc).removesuffix(".usbkey_enc")
+        out = filedialog.asksaveasfilename(title="Save Decrypted File As", initialfile=default_name)
+        if not out:
+            return
+        locker = FileLocker(self.vault_dir_var.get().strip(), self.store.master_secret)
+        try:
+            locker.decrypt_file(enc, out)
+            messagebox.showinfo("Decrypted", f"Decrypted and verified integrity:\n{out}")
+        except Exception as exc:
+            messagebox.showerror("Decryption Failed", str(exc))
+
+    # --- Keys, SSH & Recovery ---
     def refresh_keys(self) -> None:
         for item in self.keys_tree.get_children():
             self.keys_tree.delete(item)
@@ -402,6 +570,7 @@ class USBKeyDashboard(tk.Tk):
         self.refresh_log()
         messagebox.showinfo("Recovery Sheet Exported", f"Saved printable recovery sheet to:\n{path}\n\nPrint and store it safely!")
 
+    # --- Security, Updates & Alerts ---
     def set_duress_pin_gui(self) -> None:
         pin = simpledialog.askstring("Duress PIN", "Enter a 6+ character Duress (panic) PIN:", show="*", parent=self)
         if not pin:
@@ -421,9 +590,31 @@ class USBKeyDashboard(tk.Tk):
         self.refresh_log()
         messagebox.showinfo("Alerts Saved", "Intrusion alert configuration updated.")
 
-    def send_test_alert(self) -> None:
-        self.alerts.dispatch_intrusion_alert("USB-Key Test Alert", "Intrusion alert pipeline is active.", device_id="TEST")
-        messagebox.showinfo("Test Sent", "Test intrusion alert dispatched.")
+    def check_updates_gui(self) -> None:
+        try:
+            info = check_app_update()
+            if info.update_available:
+                if messagebox.askyesno("Update Available", f"New version {info.tag_name} is available (current: v{__version__}). Open release page?"):
+                    webbrowser.open(info.html_url)
+            else:
+                messagebox.showinfo("Up to Date", f"USB-Key v{__version__} is up to date (latest: {info.tag_name}).")
+        except Exception as exc:
+            messagebox.showerror("Update Check Failed", str(exc))
+
+    def download_veracrypt_gui(self) -> None:
+        try:
+            rel = fetch_latest_veracrypt_release()
+            asset = pick_veracrypt_asset_for_os(rel.assets)
+            if not asset:
+                webbrowser.open(rel.html_url)
+                return
+            dest = filedialog.asksaveasfilename(title="Save Official VeraCrypt Installer", initialfile=asset["name"])
+            if not dest:
+                return
+            path, sha256 = download_and_verify(asset["browser_download_url"], dest)
+            messagebox.showinfo("VeraCrypt Downloaded", f"Saved to:\n{path}\n\nSHA-256:\n{sha256}")
+        except Exception as exc:
+            messagebox.showerror("VeraCrypt Download Failed", str(exc))
 
     def refresh_log(self) -> None:
         self.log_text.configure(state="normal")
@@ -434,6 +625,8 @@ class USBKeyDashboard(tk.Tk):
 
 
 def main() -> None:
+    if "--portable" in sys.argv:
+        os.environ["USBKEY_PORTABLE"] = "1"
     app = USBKeyDashboard()
     app.mainloop()
 

@@ -2,7 +2,7 @@
 ; Produces dist/installer/USB-Key-Setup.exe
 
 #define MyAppName "USB-Key Security System"
-#define MyAppVersion "2.1.0"
+#define MyAppVersion "2.2.0"
 #define MyAppPublisher "USB-Key Project"
 #define MyAppExeName "USB-Key.exe"
 #define MyDashboardExeName "USB-Key-Dashboard.exe"

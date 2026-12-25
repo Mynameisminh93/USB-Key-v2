@@ -236,6 +236,25 @@ class SecurityEngine:
                 valid_result = res
         return valid_result, results
 
+    def check_quorum(
+        self,
+        connected: List[USBDevice],
+        required: Optional[int] = None,
+    ) -> Tuple[bool, List[VerificationResult], List[VerificationResult]]:
+        """Evaluate M-of-N High-Security Quorum (e.g., 2 distinct authorized USB keys plugged in).
+
+        Returns (quorum_met, valid_results, all_results).
+        """
+        needed = required if required is not None else self.store.quorum_required
+        _first, all_results = self.scan_devices(connected)
+        seen_valid_ids = set()
+        valid_results: List[VerificationResult] = []
+        for res in all_results:
+            if res.status == VerificationStatus.VALID and res.device.device_id not in seen_valid_ids:
+                seen_valid_ids.add(res.device.device_id)
+                valid_results.append(res)
+        return len(valid_results) >= needed, valid_results, all_results
+
     def check_pin_attempt(self, device: USBDevice, pin: str) -> Tuple[bool, str, bool]:
         """Verify a PIN attempt with exponential backoff and brute-force auto-revocation.
 

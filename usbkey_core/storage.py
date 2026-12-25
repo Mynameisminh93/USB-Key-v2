@@ -17,10 +17,19 @@ def utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def get_config_dir() -> str:
+def is_portable_mode() -> bool:
+    return os.environ.get("USBKEY_PORTABLE", "").strip().lower() in ("1", "true", "yes")
+
+
+def get_config_dir(portable_dir: Optional[str] = None) -> str:
+    if portable_dir:
+        return os.path.join(portable_dir, "USBKeyStorage", ".portable_config")
     override = os.environ.get("USBKEY_CONFIG_DIR")
     if override:
         return override
+    if is_portable_mode():
+        # Store config next to the executable/script on the USB drive — zero host PC files
+        return os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".portable_config")
     system = platform.system().lower()
     if system == "windows":
         base = os.getenv("APPDATA") or os.path.expanduser("~")
@@ -37,10 +46,11 @@ def get_config_path(config_dir: Optional[str] = None) -> str:
 
 
 class ConfigStore:
-    """Manages local USB-Key configuration, up to 10 devices, revocation blocklist, and audit log."""
+    """Manages local or portable USB-Key configuration, up to 10 devices, quorum, blocklist, and audit log."""
 
-    def __init__(self, config_dir: Optional[str] = None) -> None:
-        self.config_dir = config_dir or get_config_dir()
+    def __init__(self, config_dir: Optional[str] = None, portable_drive: Optional[str] = None) -> None:
+        self.portable_mode = bool(portable_drive) or is_portable_mode()
+        self.config_dir = config_dir or get_config_dir(portable_dir=portable_drive)
         self.config_path = get_config_path(self.config_dir)
         self.data: Dict[str, Any] = self._load_or_init()
 
@@ -50,7 +60,9 @@ class ConfigStore:
             "master_secret": generate_random_secret(32),
             "pin": None,
             "biometrics_enabled": False,
+            "language": "en",
             "max_devices": MAX_DEVICES,
+            "quorum_required": 1,   # M-of-N quorum (1 = single key, 2+ = multi-key quorum)
             "max_failed_attempts": 5,
             "devices": {},          # device_id -> device metadata dict
             "revoked_devices": {},  # device_id -> revocation record dict
@@ -97,6 +109,18 @@ class ConfigStore:
     @property
     def max_devices(self) -> int:
         return int(self.data.get("max_devices", MAX_DEVICES))
+
+    @property
+    def quorum_required(self) -> int:
+        return max(1, min(self.max_devices, int(self.data.get("quorum_required", 1))))
+
+    def set_quorum_required(self, required: int) -> int:
+        if required < 1 or required > self.max_devices:
+            raise ValueError(f"Quorum must be between 1 and {self.max_devices}.")
+        self.data["quorum_required"] = int(required)
+        self.log_event("QUORUM_UPDATED", quorum_required=int(required))
+        self.save()
+        return int(required)
 
     def active_devices(self) -> Dict[str, Dict[str, Any]]:
         return self.data["devices"]
