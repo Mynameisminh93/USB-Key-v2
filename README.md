@@ -1,83 +1,69 @@
-# USB Key Security System
+# USB-Key Security System (v2)
 
-This project provides a security mechanism for Windows computers, allowing access only when a specific USB device is connected. The system requires a PIN for access and checks for the USB device continuously.
+Turn up to **10 standard USB drives** into hardware-bound security keys across **Windows, Linux, and macOS**.
 
-## Supported Platforms
+## What's New in v2
 
-- **Only Works On Windows Operating System**
-
-## Features
-
-- **USB Authentication**: The system locks the computer unless a specific USB device is connected.
-- **PIN Protection**: A 6-digit PIN is required to unlock the computer when the USB device is connected.
-- **System Tray Control**: Pause, continue, and quit the security check from the system tray.
-- **Automatic Startup**: Option to run the security system at Windows startup.
-
-## Requirements
-
-- Python 3.x
-- `requirements.txt` dependencies:
-  - wmi==1.5.1
-  - pywin32==305
-  - colorama==0.4.6
-  - pillow==9.4.0
-  - infi.systray==0.1.7
+- **Hardware-Bound Cryptographic Keys**:
+  - Replaces the old hardcoded `"my_secret_key"` and drive-letter check with a 256-bit random keyfile (`.usbkey_v2.json`) bound via **HMAC-SHA256** to each USB device's hardware `device_id` and `model`.
+  - Drive-letter / mount-point independent detection.
+  - Local PIN hashed with salted **scrypt** (`hashlib.scrypt`) and verified in constant time with exponential brute-force backoff.
+- **Up to 10 Authorized USB Devices**:
+  - Tracks `device_id`, `model`, `label`, `auth_methods`, and `last_seen` in a local JSON registry (`%APPDATA%\USB-Key\config.json`, `~/Library/Application Support/USB-Key/config.json`, or `~/.config/usb-key/config.json`).
+- **Hot-Plug Enrollment (15-Second Enter Hold, Unlocked Only)**:
+  - Plugging in a new USB device **while the system is unlocked** prompts you to **hold the `Enter` key continuously for 15 seconds** (releasing early resets the timer).
+  - Enrollment is strictly blocked while the system is locked.
+- **Automatic Attack Detection & Device Blocklisting**:
+  - Detects PIN brute-force attacks, tampered keyfiles, and cloned/spoofed keyfiles copied to unauthorized USB drives.
+  - Automatically **removes** the offending device from the authorized list, adds it to `revoked_devices`, **stops responding to that device completely**, logs the incident, and locks the workstation using native OS locking (`LockWorkStation`, `CGSession`/`pmset`, or `loginctl`/`xdg-screensaver`).
+- **Multi-Factor & External Keys**:
+  - **PIN** (salted `scrypt`)
+  - **OS Biometrics & Windows Hello**: Recognized by Windows Hello (`KeyCredentialManager` + `UserConsentVerifier` for Fingerprint / Face ID / Windows Hello PIN + DPAPI key sealing), macOS Touch ID, and Linux `fprintd`.
+  - **External Account Keys**: Encrypted vault for **Facebook**, **Google**, **GitHub** (OAuth2 PKCE helper + RFC 6238 TOTP 2FA secret keys), and custom recovery tokens.
+- **Drive-Only Storage Allocation & VeraCrypt (256-Character Password)**:
+  - Stores data strictly inside the USB drive path typed by the user:
+    - **Odd GB capacity**: allocates **3 GB** from half of the drive for `install_data`, and the remaining capacity for `store_data`.
+    - **Even GB capacity**: allocates **2 GB** for `store_data`, and splits the remaining capacity equally into two halves: `keys` and `backup_keys`.
+  - Uses [VeraCrypt](https://github.com/veracrypt/VeraCrypt) CLI with a cryptographically generated **256-character password** sealed via Windows Hello / DPAPI.
+- **Windows `.exe` Installer**:
+  - Built automatically via GitHub Actions (`windows-latest`) using PyInstaller + Inno Setup (`USB-Key-Setup.exe`).
 
 ## Installation
 
-1. **Clone the repository**:
+### Windows Installer (`.exe`)
+Download **`USB-Key-Setup.exe`** from the GitHub Actions workflow artifacts or GitHub Releases, or build it locally on Windows:
+```powershell
+pip install -r requirements.txt pyinstaller
+python build_installer.py
+```
 
-    ```bash
-    git clone https://github.com/your-username/usb-key-security-system.git
-    cd USB-Key
-    ```
-
-2. **Install the required packages**:
-
-    ```bash
-    pip install -r requirements.txt
-    ```
-
-3. **Run the configuration script**:
-
-    ```bash
-    python config.py
-    ```
-
-    Follow the on-screen instructions to select the USB device and set up the PIN.
+### From Source (Windows / Linux / macOS)
+```bash
+pip install -r requirements.txt
+```
 
 ## Usage
 
-### Configuring the USB Key and PIN
+### 1. Configure PIN, Devices, Drive Storage, VeraCrypt, Biometrics & External Keys
 
-Run `config.py` to configure the USB device and set up the PIN. The configuration script will:
+```bash
+python config.py
+```
 
-- List all connected USB mass storage devices.
-- Prompt you to select the USB device to use as the key.
-- Ask you to enter a 6-digit secure PIN.
-- Save a key file to the selected USB device.
-- Optionally set the program to run at Windows startup.
+### 2. Run the Background Monitor
 
-### Running the Security System
+```bash
+python usbkey.py
+# Or without GUI/tray:
+python usbkey.py --headless
+```
 
-Run `usbkey.pyw` to start the security system. The system will:
+### 3. Run Tests
 
-- Check if the specified USB device is connected.
-- Prompt for the PIN if the USB device is connected.
-- Lock the computer if the USB device is not connected or the PIN is incorrect.
-- Provide system tray options to pause, continue, or quit the security check.
-
-## Development
-
-### Updating the USB Key Path
-
-The `config.py` script will update the `DEVICE_PATH` variable in `usbkey.py` with the selected USB device path.
-
-### Creating a Shortcut for Startup
-
-The `config.py` script will also create a shortcut to `usbkey.pyw` (a copy of `usbkey.py`) in the Windows startup folder if you choose to run the program at startup.
+```bash
+python -m unittest discover -s tests -v
+```
 
 ## License
 
-This project is licensed under the MIT License. See the [LICENSE](LICENSE) file for details.
-
+MIT License — see [LICENSE](LICENSE).

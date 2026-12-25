@@ -1,151 +1,215 @@
+"""USB-Key v2 background security monitor (cross-platform: Windows, Linux, macOS).
+
+Features:
+- Drive-letter-independent hardware verification (up to 10 authorized USB devices)
+- Real OS workstation locking (LockWorkStation / loginctl / CGSession)
+- Attack detection -> automatic device removal, permanent blocklisting, and zero response
+- Hot-plug enrollment via 15-second continuous Enter hold (ONLY when unlocked)
+- Thread-safe GUI + optional system tray (pystray) with zero busy-wait CPU spin
+"""
+
+from __future__ import annotations
+
+import logging
 import os
-import tkinter as tk
-from tkinter import Toplevel
+import queue
+import sys
+import threading
 import time
-import json
-import hashlib
-from infi.systray import SysTrayIcon
+from typing import Optional, Set
 
-DEVICE_PATH = "E:"
-KEY_DATA = "my_secret_key"
+from usbkey_core import ENROLL_HOLD_SECONDS, __version__
+from usbkey_core.auth_providers import BiometricProvider
+from usbkey_core.platform_usb import USBDevice, list_usb_devices, lock_workstation
+from usbkey_core.security import SecurityEngine, VerificationStatus
+from usbkey_core.storage import ConfigStore
 
-fullscreen_message = None
-message_var = None
-pause_lock = False
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+)
+logger = logging.getLogger("usbkey")
 
-def check_usb():
-    key_file_path = os.path.join(DEVICE_PATH, "keyfile.txt")
-    if os.path.exists(key_file_path):
-        with open(key_file_path, 'r') as key_file:
-            key_lines = key_file.readlines()
-            if len(key_lines) == 2 and key_lines[0].strip() == KEY_DATA:
-                return key_lines[1].strip()
-    return None
 
-def show_fullscreen_message(message):
-    global fullscreen_message, message_var
-    if fullscreen_message is None:
-        root = tk.Tk()
-        root.attributes('-fullscreen', True)
-        root.config(cursor='none', bg='black')
-        root.title(message)
+class USBKeyMonitor:
+    """Monitors USB insertions/removals and enforces lock, enrollment, and attack response."""
 
-        message_var = tk.StringVar()
-        message_var.set(message)
-        label = tk.Label(root, textvariable=message_var, font=('Helvetica', 32), fg='white', bg='black')
-        label.pack(expand=True)
+    def __init__(
+        self,
+        store: Optional[ConfigStore] = None,
+        poll_interval: float = 1.5,
+        headless: bool = False,
+    ) -> None:
+        self.store = store or ConfigStore()
+        self.engine = SecurityEngine(self.store)
+        self.poll_interval = poll_interval
+        self.headless = headless
 
-        def on_closing():
-            pass
-        root.protocol('WM_DELETE_WINDOW', on_closing)
-        root.attributes('-topmost', True)
-        root.focus_force()
+        self.is_unlocked: bool = False
+        self.paused: bool = False
+        self._stop_event = threading.Event()
+        self._seen_unregistered: Set[str] = set()
+        self._ui_queue: "queue.Queue[tuple[str, USBDevice]]" = queue.Queue()
 
-        root.update_idletasks()
-        root.update()
+    def pause(self) -> None:
+        self.paused = True
+        logger.info("USB-Key monitoring paused.")
 
-        fullscreen_message = root
-    else:
-        message_var.set(message)
+    def resume(self) -> None:
+        self.paused = False
+        logger.info("USB-Key monitoring resumed.")
 
-def ask_pin(parent):
-    pin_window = Toplevel(parent)
-    pin_window.title('secure pin')
-    pin_window.geometry('300x200+600+200')
-    pin_window.attributes('-topmost', True)
-    pin_window.focus_force()
-    
-    pin_window.resizable(False, False)
-    pin_window.overrideredirect(True)
-    
-    pin_window.configure(bg='#2e2e2e')
+    def stop(self) -> None:
+        self._stop_event.set()
 
-    label = tk.Label(pin_window, text='Enter PIN Code:', font=('Helvetica', 16), fg='white', bg='#2e2e2e')
-    label.pack(pady=(20, 10))
+    def _authenticate_for_unlock(self, device: USBDevice) -> bool:
+        if self.headless:
+            # In headless mode, require biometric verification if enabled, otherwise stay locked.
+            if self.store.data.get("biometrics_enabled"):
+                res = BiometricProvider.verify("Unlock USB-Key")
+                return res.success
+            return False
 
-    pin_entry = tk.Entry(pin_window, font=('Helvetica', 16), show='*', relief='flat', bg='#3e3e3e', fg='white', insertbackground='white', highlightthickness=0)
-    pin_entry.pack(pady=(0, 20), ipadx=5, ipady=5)
-    pin_entry.focus()
+        from usbkey_core.ui import prompt_unlock_dialog
 
-    pin_code = None
+        def on_pin(pin: str):
+            return self.engine.check_pin_attempt(device, pin)
 
-    def on_submit(event=None):
-        nonlocal pin_code
-        pin_code = pin_entry.get()
-        pin_window.destroy()
+        def on_bio():
+            res = BiometricProvider.verify("Unlock USB-Key")
+            return res.success, res.message
 
-    submit_button = tk.Button(pin_window, text='UNLOCK', command=on_submit, font=('Helvetica', 16), bg='#4CAF50', fg='white', relief='flat', activebackground='#45a049')
-    submit_button.pack(ipadx=10, ipady=5)
+        unlocked, attack = prompt_unlock_dialog(
+            device=device,
+            biometrics_enabled=bool(self.store.data.get("biometrics_enabled")),
+            on_pin_submit=on_pin,
+            on_biometric_submit=on_bio,
+        )
+        if attack:
+            logger.warning("Attack detected during unlock on %s; locking workstation.", device.device_id)
+            lock_workstation()
+            return False
+        return unlocked
 
-    pin_window.bind('<Return>', on_submit)
+    def _handle_hotplug_enrollment(self, device: USBDevice) -> None:
+        """Allow enrolling a newly plugged-in USB device ONLY while unlocked, with 15s Enter hold."""
+        allowed, reason = self.engine.can_enroll(device, is_unlocked=self.is_unlocked)
+        if not allowed:
+            logger.debug("Skipping enrollment for %s: %s", device.device_id, reason)
+            return
+        if self.headless:
+            logger.info("New USB device %s detected while unlocked; run config.py to enroll.", device.device_id)
+            return
 
-    def on_closing():
-        pass
-    pin_window.protocol('WM_DELETE_WINDOW', on_closing)
-    pin_window.grab_set()
-    parent.wait_window(pin_window)
+        from usbkey_core.ui import prompt_hold_enter_to_enroll
 
-    return pin_code
+        timer = prompt_hold_enter_to_enroll(device, hold_seconds=ENROLL_HOLD_SECONDS)
+        if timer is not None and timer.is_complete():
+            try:
+                methods = ["pin"] + (["biometrics"] if self.store.data.get("biometrics_enabled") else [])
+                rec = self.engine.enroll_device(
+                    device,
+                    is_unlocked=self.is_unlocked,
+                    hold_timer=timer,
+                    require_hold=True,
+                    auth_methods=methods,
+                )
+                logger.info("Hot-plug enrolled USB key: %s (%s)", rec["model"], rec["device_id"])
+            except PermissionError as exc:
+                logger.warning("Hot-plug enrollment rejected: %s", exc)
 
-def on_quit(systray):
-    os._exit(0)
+    def poll_once(self) -> None:
+        """Run a single scan cycle across all connected USB devices."""
+        if self.paused:
+            return
 
-def on_pause(systray):
-    global pause_lock, fullscreen_message
-    pause_lock = True
-    if fullscreen_message:
-        fullscreen_message.destroy()
-        fullscreen_message = None
+        connected = list_usb_devices()
+        connected_ids = {d.device_id for d in connected}
+        # Clear unregistered cache for devices that were unplugged
+        self._seen_unregistered.intersection_update(connected_ids)
 
-def on_continue(systray):
-    global pause_lock
-    pause_lock = False
+        valid_res, all_results = self.engine.scan_devices(connected)
 
-def main():
-    global fullscreen_message, message_var, pause_lock
-    stored_hashed_pin = check_usb()
-    if stored_hashed_pin is None:
-        show_fullscreen_message('Key Not Found')
-    else:
-        show_fullscreen_message('')
+        # 1. Handle any attack detections immediately (device is already auto-revoked & ignored)
+        for res in all_results:
+            if res.status == VerificationStatus.ATTACK_DETECTED:
+                logger.error("SECURITY ATTACK DETECTED on %s: %s", res.device.device_id, res.reason)
+                self.is_unlocked = False
+                lock_workstation()
 
-    def check_pin_and_unlock():
-        global fullscreen_message, message_var, pause_lock
-        while True:
-            if pause_lock:
-                time.sleep(1)
-                continue
-            
-            if check_usb() is None:
-                show_fullscreen_message('! KEY NOT FOUND !')
+        # 2. Enforce presence of an authorized USB key
+        if valid_res is None:
+            if self.is_unlocked:
+                logger.info("Authorized USB key removed. Locking workstation.")
+                self.is_unlocked = False
+                lock_workstation()
+            return
+
+        # 3. Valid USB key is present — authenticate if currently locked
+        if not self.is_unlocked:
+            if self._authenticate_for_unlock(valid_res.device):
+                self.is_unlocked = True
+                logger.info("System unlocked with USB key %s (%s).", valid_res.device.model, valid_res.device.device_id)
             else:
-                if fullscreen_message:
-                    pin_correct = False
-                    while not pin_correct:
-                        pin = ask_pin(fullscreen_message)
-                        hashed_pin = hashlib.sha256(pin.encode()).hexdigest()
-                        if hashed_pin == stored_hashed_pin:
-                            pin_correct = True
-                            fullscreen_message.destroy()
-                            fullscreen_message = None
-                            break
-                        else:
-                            message_var.set('Wrong PIN, try again.')
+                lock_workstation()
+                return
 
-            while check_usb() is not None:
-                time.sleep(1)
-                if pause_lock:
-                    break
+        # 4. System is UNLOCKED: offer 15-second Enter-hold enrollment for any newly plugged unregistered USB
+        if self.is_unlocked and self.store.device_count() < self.store.max_devices:
+            for res in all_results:
+                if (
+                    res.status == VerificationStatus.UNREGISTERED
+                    and res.device.device_id not in self._seen_unregistered
+                ):
+                    self._seen_unregistered.add(res.device.device_id)
+                    self._handle_hotplug_enrollment(res.device)
 
-            if check_usb() is None and not pause_lock:
-                show_fullscreen_message('! KEY NOT FOUND !')
+    def _start_systray_background(self) -> None:
+        """Start optional cross-platform system tray icon using pystray."""
+        if self.headless:
+            return
+        try:
+            import pystray  # type: ignore
+            from PIL import Image  # type: ignore
+        except ImportError:
+            logger.info("pystray/Pillow not installed; running without system tray icon.")
+            return
 
-    menu_options = (("Continue Lock", None, on_continue),
-                    ("Pause Lock", None, on_pause))
-    systray = SysTrayIcon("icon.ico", "USB Key Checker", menu_options, on_quit=on_quit)
-    systray.start()
+        icon_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "icon.ico")
+        try:
+            image = Image.open(icon_path) if os.path.exists(icon_path) else Image.new("RGB", (64, 64), (46, 160, 67))
+        except Exception:
+            image = Image.new("RGB", (64, 64), (46, 160, 67))
 
-    check_pin_and_unlock()
+        menu = pystray.Menu(
+            pystray.MenuItem("Resume Lock", lambda _icon, _item: self.resume()),
+            pystray.MenuItem("Pause Lock", lambda _icon, _item: self.pause()),
+            pystray.MenuItem("Quit", lambda icon, _item: (self.stop(), icon.stop())),
+        )
+        tray = pystray.Icon("USB-Key", image, f"USB-Key v{__version__}", menu)
+        threading.Thread(target=tray.run, daemon=True).start()
 
-if __name__ == '__main__':
+    def run(self) -> None:
+        logger.info(
+            "USB-Key v%s monitor started (%d/%d devices registered).",
+            __version__,
+            self.store.device_count(),
+            self.store.max_devices,
+        )
+        self._start_systray_background()
+        try:
+            while not self._stop_event.is_set():
+                self.poll_once()
+                self._stop_event.wait(self.poll_interval)
+        except KeyboardInterrupt:
+            logger.info("USB-Key monitor stopped by user.")
+
+
+def main() -> None:
+    headless = "--headless" in sys.argv
+    monitor = USBKeyMonitor(headless=headless)
+    monitor.run()
+
+
+if __name__ == "__main__":
     main()
