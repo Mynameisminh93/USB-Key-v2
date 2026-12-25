@@ -155,10 +155,11 @@ class TestUSBKeyV2(unittest.TestCase):
         usb = self._make_usb(1)
         self.engine.enroll_device(usb, is_unlocked=True, hold_timer=self._completed_hold_timer())
 
-        # Tamper with secret inside keyfile
+        # Tamper with secret inside keyfile (remove first so Windows HIDDEN attribute doesn't block open('w'))
         with open(usb.keyfile_path, "r", encoding="utf-8") as fh:
             data = json.load(fh)
         data["secret"] = "00" * 32
+        os.remove(usb.keyfile_path)
         with open(usb.keyfile_path, "w", encoding="utf-8") as fh:
             json.dump(data, fh)
 
@@ -283,6 +284,111 @@ class TestUSBKeyV2(unittest.TestCase):
             require_hello=False,
         )
         self.assertEqual(unsealed, pw)
+
+    def test_automount_and_force_dismount(self) -> None:
+        from unittest.mock import MagicMock
+        from usbkey_core.automount import AutoMountManager
+        from usbkey_core.drive_storage import (
+            VeraCryptManager,
+            calculate_drive_allocation,
+            generate_veracrypt_password,
+            initialize_drive_layout,
+        )
+        from usbkey_core.windows_hello import WindowsHelloBridge
+
+        mount = os.path.join(self.tmp.name, "vc_usb")
+        os.makedirs(mount, exist_ok=True)
+        alloc = calculate_drive_allocation(mount, 16)
+        paths = initialize_drive_layout(alloc)
+        vol_file = os.path.join(paths["keys"], "keys.hc")
+        with open(vol_file, "wb") as fh:
+            fh.write(b"dummy-container")
+
+        pw = generate_veracrypt_password()
+        sealed = WindowsHelloBridge.seal_veracrypt_password(self.store.master_secret, pw)
+        self.store.set_drive_storage("DEV-1", alloc.to_dict(), sealed, {"keys": vol_file})
+
+        vc = MagicMock(spec=VeraCryptManager)
+        vc.is_available.return_value = True
+        vc.mount_volume.return_value = MagicMock(returncode=0, stdout="", stderr="")
+        vc.dismount_volume.return_value = MagicMock(returncode=0, stdout="", stderr="")
+
+        mgr = AutoMountManager(self.store, vc_manager=vc)
+        ok, targets, _msg = mgr.mount_device_volumes("DEV-1", require_hello=False)
+        self.assertTrue(ok)
+        self.assertEqual(len(targets), 1)
+        vc.mount_volume.assert_called_once()
+
+        dismounted = mgr.force_dismount_all(reason="attack")
+        self.assertEqual(len(dismounted), 1)
+        vc.dismount_volume.assert_called_once()
+
+    def test_recovery_backup_sync_and_html_sheet(self) -> None:
+        from usbkey_core.drive_storage import calculate_drive_allocation, initialize_drive_layout
+        from usbkey_core.recovery import RecoveryManager
+
+        mount = os.path.join(self.tmp.name, "even_rec_usb")
+        os.makedirs(mount, exist_ok=True)
+        alloc = calculate_drive_allocation(mount, 16)
+        paths = initialize_drive_layout(alloc)
+        with open(os.path.join(paths["keys"], "vault.key"), "w", encoding="utf-8") as fh:
+            fh.write("encrypted-key-data")
+
+        rec = RecoveryManager(self.store)
+        count, manifest_path = rec.sync_keys_to_backup(mount)
+        self.assertEqual(count, 1)
+        self.assertTrue(os.path.isfile(manifest_path))
+        self.assertTrue(os.path.isfile(os.path.join(paths["backup_keys"], "vault.key")))
+
+        code = rec.create_recovery_code()
+        self.assertTrue(rec.verify_recovery_code(code))
+        self.assertFalse(rec.verify_recovery_code("00000000-00000000"))
+
+        sheet = rec.export_recovery_sheet(code, os.path.join(self.tmp.name, "recovery.html"))
+        self.assertTrue(os.path.isfile(sheet))
+        with open(sheet, "r", encoding="utf-8") as fh:
+            self.assertIn(code, fh.read())
+
+    def test_passkeys_alerts_and_hardening(self) -> None:
+        from usbkey_core.alerts import AlertDispatcher
+        from usbkey_core.fido_ssh import PasskeyManager
+        from usbkey_core.hardening import (
+            DuressPinManager,
+            InactivityWatchdog,
+            build_windows_service_commands,
+        )
+
+        # Passkeys with monotonic sign counter
+        pm = PasskeyManager(self.store)
+        cred = pm.register_passkey("github.com", "alice", "LINUX:DEV-1")
+        sig1 = pm.sign_challenge(cred["credential_id"], "nonce-1", "LINUX:DEV-1")
+        sig2 = pm.sign_challenge(cred["credential_id"], "nonce-2", "LINUX:DEV-1")
+        self.assertEqual(sig1["sign_count"], 1)
+        self.assertEqual(sig2["sign_count"], 2)
+        self.assertNotEqual(sig1["signature"], sig2["signature"])
+
+        # Duress PIN & Inactivity Watchdog
+        duress = DuressPinManager(self.store)
+        duress.set_duress_pin("999888")
+        self.assertTrue(duress.is_duress_pin("999888"))
+        self.assertFalse(duress.is_duress_pin("123456"))
+
+        wd = InactivityWatchdog(timeout_seconds=300.0, idle_provider=lambda: 305.0)
+        self.assertTrue(wd.should_lock())
+        wd_off = InactivityWatchdog(timeout_seconds=0.0, idle_provider=lambda: 9999.0)
+        self.assertFalse(wd_off.should_lock())
+
+        # Windows Service commands
+        cmds = build_windows_service_commands(r"C:\Program Files\USB-Key\USB-Key.exe")
+        self.assertEqual(cmds[0][0], "sc.exe")
+        self.assertEqual(cmds[0][1], "create")
+
+        # Intrusion alert webhook dispatch (mocked HTTP)
+        dispatcher = AlertDispatcher(self.store)
+        dispatcher.configure(webhook_url="https://example.invalid/webhook", desktop_notifications=False)
+        with patch("usbkey_core.alerts.post_webhook", return_value=True) as mock_post:
+            dispatcher.dispatch_intrusion_alert("Attack", "Tampered keyfile", device_id="DEV-1", async_send=False)
+            mock_post.assert_called_once()
 
 
 if __name__ == "__main__":

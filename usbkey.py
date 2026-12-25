@@ -1,9 +1,11 @@
-"""USB-Key v2 background security monitor (cross-platform: Windows, Linux, macOS).
+"""USB-Key v2.1 background security monitor (cross-platform: Windows, Linux, macOS).
 
 Features:
 - Drive-letter-independent hardware verification (up to 10 authorized USB devices)
 - Real OS workstation locking (LockWorkStation / loginctl / CGSession)
-- Attack detection -> automatic device removal, permanent blocklisting, and zero response
+- Auto-mount VeraCrypt 256-char volumes on unlock; force-dismount + clear ssh-agent on unplug/attack/duress
+- Attack detection -> automatic device removal, permanent blocklisting, real-time intrusion alerts, and zero response
+- Duress PIN & Inactivity Auto-Lock Watchdog
 - Hot-plug enrollment via 15-second continuous Enter hold (ONLY when unlocked)
 - Thread-safe GUI + optional system tray (pystray) with zero busy-wait CPU spin
 """
@@ -15,11 +17,14 @@ import os
 import queue
 import sys
 import threading
-import time
 from typing import Optional, Set
 
 from usbkey_core import ENROLL_HOLD_SECONDS, __version__
+from usbkey_core.alerts import AlertDispatcher
 from usbkey_core.auth_providers import BiometricProvider
+from usbkey_core.automount import AutoMountManager
+from usbkey_core.fido_ssh import SSHKeyAgentBridge
+from usbkey_core.hardening import DuressPinManager, InactivityWatchdog
 from usbkey_core.platform_usb import USBDevice, list_usb_devices, lock_workstation
 from usbkey_core.security import SecurityEngine, VerificationStatus
 from usbkey_core.storage import ConfigStore
@@ -32,19 +37,26 @@ logger = logging.getLogger("usbkey")
 
 
 class USBKeyMonitor:
-    """Monitors USB insertions/removals and enforces lock, enrollment, and attack response."""
+    """Monitors USB insertions/removals and enforces lock, VeraCrypt auto-mount, alerts, and enrollment."""
 
     def __init__(
         self,
         store: Optional[ConfigStore] = None,
         poll_interval: float = 1.5,
         headless: bool = False,
+        idle_timeout_seconds: float = 0.0,
     ) -> None:
         self.store = store or ConfigStore()
         self.engine = SecurityEngine(self.store)
+        self.automount = AutoMountManager(self.store)
+        self.alerts = AlertDispatcher(self.store)
+        self.duress = DuressPinManager(self.store)
+        self.watchdog = InactivityWatchdog(
+            timeout_seconds=idle_timeout_seconds or float(self.store.data.get("idle_timeout_seconds", 0.0))
+        )
+
         self.poll_interval = poll_interval
         self.headless = headless
-
         self.is_unlocked: bool = False
         self.paused: bool = False
         self._stop_event = threading.Event()
@@ -62,9 +74,21 @@ class USBKeyMonitor:
     def stop(self) -> None:
         self._stop_event.set()
 
+    def _lockdown(self, reason: str, device_id: str = "", alert: bool = False) -> None:
+        """Force-dismount VeraCrypt volumes, clear ssh-agent, lock OS, and optionally dispatch intrusion alert."""
+        self.is_unlocked = False
+        self.automount.force_dismount_all(reason=reason)
+        SSHKeyAgentBridge.clear_ssh_agent()
+        if alert:
+            self.alerts.dispatch_intrusion_alert(
+                title="USB-Key Security Alert",
+                detail=reason,
+                device_id=device_id,
+            )
+        lock_workstation()
+
     def _authenticate_for_unlock(self, device: USBDevice) -> bool:
         if self.headless:
-            # In headless mode, require biometric verification if enabled, otherwise stay locked.
             if self.store.data.get("biometrics_enabled"):
                 res = BiometricProvider.verify("Unlock USB-Key")
                 return res.success
@@ -73,6 +97,11 @@ class USBKeyMonitor:
         from usbkey_core.ui import prompt_unlock_dialog
 
         def on_pin(pin: str):
+            if self.duress.is_duress_pin(pin):
+                self.store.log_event("DURESS_PIN_ENTERED", device_id=device.device_id)
+                self.store.save()
+                self._lockdown("Duress PIN entered — silent lockdown triggered.", device_id=device.device_id, alert=True)
+                return False, "Session locked.", True
             return self.engine.check_pin_attempt(device, pin)
 
         def on_bio():
@@ -86,8 +115,8 @@ class USBKeyMonitor:
             on_biometric_submit=on_bio,
         )
         if attack:
-            logger.warning("Attack detected during unlock on %s; locking workstation.", device.device_id)
-            lock_workstation()
+            logger.warning("Attack/duress triggered during unlock on %s; locking workstation.", device.device_id)
+            self._lockdown(f"Attack/duress during unlock on {device.device_id}", device_id=device.device_id, alert=True)
             return False
         return unlocked
 
@@ -123,9 +152,14 @@ class USBKeyMonitor:
         if self.paused:
             return
 
+        # 0. Inactivity auto-lock check
+        if self.is_unlocked and self.watchdog.should_lock():
+            logger.info("Inactivity timeout reached. Dismounting VeraCrypt and locking workstation.")
+            self._lockdown("Inactivity timeout auto-lock", alert=False)
+            return
+
         connected = list_usb_devices()
         connected_ids = {d.device_id for d in connected}
-        # Clear unregistered cache for devices that were unplugged
         self._seen_unregistered.intersection_update(connected_ids)
 
         valid_res, all_results = self.engine.scan_devices(connected)
@@ -134,15 +168,13 @@ class USBKeyMonitor:
         for res in all_results:
             if res.status == VerificationStatus.ATTACK_DETECTED:
                 logger.error("SECURITY ATTACK DETECTED on %s: %s", res.device.device_id, res.reason)
-                self.is_unlocked = False
-                lock_workstation()
+                self._lockdown(res.reason, device_id=res.device.device_id, alert=True)
 
         # 2. Enforce presence of an authorized USB key
         if valid_res is None:
             if self.is_unlocked:
-                logger.info("Authorized USB key removed. Locking workstation.")
-                self.is_unlocked = False
-                lock_workstation()
+                logger.info("Authorized USB key removed. Force-dismounting VeraCrypt and locking workstation.")
+                self._lockdown("Authorized USB key removed", alert=False)
             return
 
         # 3. Valid USB key is present — authenticate if currently locked
@@ -150,6 +182,13 @@ class USBKeyMonitor:
             if self._authenticate_for_unlock(valid_res.device):
                 self.is_unlocked = True
                 logger.info("System unlocked with USB key %s (%s).", valid_res.device.model, valid_res.device.device_id)
+                # Auto-mount VeraCrypt volumes if configured for this device or mount point
+                for lookup_id in (valid_res.device.device_id, valid_res.device.mount_point):
+                    if lookup_id in self.store.data.get("drive_storage", {}):
+                        self.automount.mount_device_volumes(
+                            lookup_id,
+                            require_hello=bool(self.store.data.get("biometrics_enabled")),
+                        )
             else:
                 lock_workstation()
                 return
@@ -165,7 +204,6 @@ class USBKeyMonitor:
                     self._handle_hotplug_enrollment(res.device)
 
     def _start_systray_background(self) -> None:
-        """Start optional cross-platform system tray icon using pystray."""
         if self.headless:
             return
         try:
@@ -184,6 +222,7 @@ class USBKeyMonitor:
         menu = pystray.Menu(
             pystray.MenuItem("Resume Lock", lambda _icon, _item: self.resume()),
             pystray.MenuItem("Pause Lock", lambda _icon, _item: self.pause()),
+            pystray.MenuItem("Force Dismount & Lock", lambda _icon, _item: self._lockdown("Manual tray lock")),
             pystray.MenuItem("Quit", lambda icon, _item: (self.stop(), icon.stop())),
         )
         tray = pystray.Icon("USB-Key", image, f"USB-Key v{__version__}", menu)

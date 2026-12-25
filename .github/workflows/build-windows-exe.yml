@@ -42,6 +42,7 @@ jobs:
           name: USB-Key-Windows-Installer
           path: |
             dist/USB-Key.exe
+            dist/USB-Key-Dashboard.exe
             dist/USB-Key-Config.exe
             dist/installer/USB-Key-Setup.exe
       - name: Attach Installer to Release (on tag push)
@@ -50,6 +51,7 @@ jobs:
         with:
           files: |
             dist/USB-Key.exe
+            dist/USB-Key-Dashboard.exe
             dist/USB-Key-Config.exe
             dist/installer/USB-Key-Setup.exe
         env:

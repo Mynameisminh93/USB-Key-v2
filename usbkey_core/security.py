@@ -330,6 +330,11 @@ class SecurityEngine:
         )
         payload = build_keyfile_payload(device.device_id, device.model, secret_hex)
 
+        if os.path.exists(device.keyfile_path):
+            try:
+                os.remove(device.keyfile_path)
+            except OSError:
+                pass
         with open(device.keyfile_path, "w", encoding="utf-8") as fh:
             fh.write(payload)
         hide_file_if_windows(device.keyfile_path)

@@ -1,8 +1,10 @@
 """Build standalone Windows executables and USB-Key-Setup.exe installer.
 
-Usage (on Windows):
-    pip install -r requirements.txt pyinstaller
-    python build_installer.py
+Builds:
+- dist/USB-Key.exe            (Background monitor & tray)
+- dist/USB-Key-Dashboard.exe  (Modern Desktop GUI Dashboard)
+- dist/USB-Key-Config.exe     (Interactive CLI Configuration)
+- dist/installer/USB-Key-Setup.exe (Inno Setup Windows installer)
 """
 
 from __future__ import annotations
@@ -35,7 +37,9 @@ def build_executables() -> None:
     ]
     # 1. Background monitor (GUI / tray, no console window)
     run(pyinstaller + common + ["--windowed", "--name", "USB-Key", "usbkey.py"])
-    # 2. Interactive CLI configuration utility
+    # 2. Modern Desktop GUI Dashboard
+    run(pyinstaller + common + ["--windowed", "--name", "USB-Key-Dashboard", "usbkey_gui.py"])
+    # 3. Interactive CLI configuration utility
     run(pyinstaller + common + ["--console", "--name", "USB-Key-Config", "config.py"])
 
 

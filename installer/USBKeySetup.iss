@@ -1,10 +1,11 @@
-; Inno Setup Script for USB-Key Security System v2
+; Inno Setup Script for USB-Key Security System v2.1
 ; Produces dist/installer/USB-Key-Setup.exe
 
 #define MyAppName "USB-Key Security System"
-#define MyAppVersion "2.0.0"
+#define MyAppVersion "2.1.0"
 #define MyAppPublisher "USB-Key Project"
 #define MyAppExeName "USB-Key.exe"
+#define MyDashboardExeName "USB-Key-Dashboard.exe"
 #define MyConfigExeName "USB-Key-Config.exe"
 
 [Setup]
@@ -29,23 +30,45 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
-Name: "autostart"; Description: "Start USB-Key automatically when Windows starts"; GroupDescription: "Startup Options:"
+Name: "autostart"; Description: "Start USB-Key monitor automatically when Windows starts"; GroupDescription: "Startup Options:"
+Name: "winservice"; Description: "Register hardened Windows Service (requires Admin privileges)"; GroupDescription: "Hardening Options:"; Flags: unchecked
 
 [Files]
 Source: "..\dist\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\dist\{#MyDashboardExeName}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\dist\{#MyConfigExeName}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\icon.ico"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\icon.ico"
-Name: "{group}\USB-Key Configuration"; Filename: "{app}\{#MyConfigExeName}"; IconFilename: "{app}\icon.ico"
+Name: "{group}\USB-Key Dashboard"; Filename: "{app}\{#MyDashboardExeName}"; IconFilename: "{app}\icon.ico"
+Name: "{group}\USB-Key Background Monitor"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\icon.ico"
+Name: "{group}\USB-Key CLI Configuration"; Filename: "{app}\{#MyConfigExeName}"; IconFilename: "{app}\icon.ico"
 Name: "{group}\{cm:UninstallProgram,{#MyAppName}}"; Filename: "{uninstallexe}"
-Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\icon.ico"; Tasks: desktopicon
+Name: "{autodesktop}\USB-Key Dashboard"; Filename: "{app}\{#MyDashboardExeName}"; IconFilename: "{app}\icon.ico"; Tasks: desktopicon
 
 [Registry]
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "USBKeySecurity"; ValueData: """{app}\{#MyAppExeName}"""; Flags: uninsdeletevalue; Tasks: autostart
 
 [Run]
-Filename: "{app}\{#MyConfigExeName}"; Description: "Launch USB-Key Configuration now"; Flags: nowait postinstall skipifsilent
+Filename: "sc.exe"; Parameters: "create USBKeySecurityService binPath= ""\""{app}\{#MyAppExeName}\"" --headless"" start= auto DisplayName= ""USB-Key Security Service"""; Flags: runhidden; Tasks: winservice
+Filename: "{app}\{#MyDashboardExeName}"; Description: "Launch USB-Key Dashboard now"; Flags: nowait postinstall skipifsilent
+
+[Code]
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  ErrorCode: Integer;
+begin
+  if CurStep = ssPostInstall then
+  begin
+    if (not FileExists('C:\Program Files\VeraCrypt\VeraCrypt.exe')) and
+       (not FileExists('C:\Program Files (x86)\VeraCrypt\VeraCrypt.exe')) then
+    begin
+      if MsgBox('VeraCrypt was not detected on this PC. VeraCrypt is required for 256-character encrypted USB containers. Open the VeraCrypt GitHub releases page now?', mbConfirmation, MB_YESNO) = IDYES then
+      begin
+        ShellExec('open', 'https://github.com/veracrypt/VeraCrypt/releases', '', '', SW_SHOWNORMAL, ewNoWait, ErrorCode);
+      end;
+    end;
+  end;
+end;
