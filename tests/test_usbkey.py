@@ -559,6 +559,107 @@ class TestUSBKeyV2(unittest.TestCase):
         warn_report = inspect_drive_health(health_dir, expected_allocation=huge_alloc, probe_bytes=1024)
         self.assertTrue(any("Reported capacity" in w for w in warn_report.warnings))
 
+    def test_v24_host_devices_10_limit_and_attack_revocation(self) -> None:
+        from usbkey_core.host_devices import HostDeviceRegistry, HostIdentity
+
+        usb_root = os.path.join(self.tmp.name, "single_usb_10_pcs")
+        os.makedirs(usb_root, exist_ok=True)
+        reg = HostDeviceRegistry(usb_root, max_hosts=10)
+
+        # Cannot enroll a PC while locked
+        pc0 = HostIdentity("HOST-000", "pc0", "Dell XPS 15", "Windows")
+        with self.assertRaises(PermissionError):
+            reg.enroll_host(pc0, is_unlocked=False, hold_timer=self._completed_hold_timer())
+
+        # Enroll 10 distinct host PCs using 15-second Enter hold while unlocked
+        for i in range(10):
+            pc = HostIdentity(f"HOST-{i:03d}", f"pc-{i}", f"ThinkPad X1 Gen {i}", "Windows")
+            reg.enroll_host(pc, is_unlocked=True, hold_timer=self._completed_hold_timer())
+        self.assertEqual(reg.host_count(), 10)
+
+        # 11th PC is rejected
+        pc11 = HostIdentity("HOST-011", "pc-11", "MacBook Pro", "Darwin")
+        with self.assertRaises(PermissionError):
+            reg.enroll_host(pc11, is_unlocked=True, hold_timer=self._completed_hold_timer())
+
+        # Attack on pc-3 auto-revokes it and stops responding to it permanently
+        victim = HostIdentity("HOST-003", "pc-3", "ThinkPad X1 Gen 3", "Windows")
+        reg.revoke_host_on_attack(victim, "BRUTE_FORCE_PIN")
+        self.assertFalse(reg.is_authorized("HOST-003"))
+        self.assertFalse(reg.should_respond_to_host("HOST-003"))
+        self.assertEqual(reg.host_count(), 9)
+
+    def test_v24_shamir_stego_audit_folder_and_badusb(self) -> None:
+        from usbkey_core.audit_chain import HashChainedAuditLog
+        from usbkey_core.badusb_guard import BadUSBGuard, USBFingerprint
+        from usbkey_core.folder_guard import FolderGuard
+        from usbkey_core.shamir import combine_shares, split_secret
+        from usbkey_core.stego import create_minimal_png, embed_key_in_png, extract_key_from_png
+
+        # 1. Shamir's Secret Sharing (3-of-5)
+        secret = b"USB-KEY-MASTER-RECOVERY-256BIT-SECRET!"
+        shares = split_secret(secret, threshold=3, total_shares=5)
+        self.assertEqual(len(shares), 5)
+        # Any 3 shares reconstruct the exact secret
+        self.assertEqual(combine_shares([shares[0], shares[2], shares[4]]), secret)
+        self.assertEqual(combine_shares([shares[1], shares[3], shares[4]]), secret)
+        # 2 shares cannot reconstruct the secret
+        self.assertNotEqual(combine_shares([shares[0], shares[1]]), secret)
+
+        # 2. PNG Steganography Keyfile Mode
+        cover = os.path.join(self.tmp.name, "vacation.png")
+        stego = os.path.join(self.tmp.name, "vacation_key.png")
+        with open(cover, "wb") as fh:
+            fh.write(create_minimal_png())
+        payload = '{"magic":"USBKEY-V2","secret":"abc123"}'
+        embed_key_in_png(cover, stego, self.store.master_secret, payload)
+        self.assertEqual(extract_key_from_png(stego, self.store.master_secret), payload)
+        # Wrong master key cannot extract
+        self.assertIsNone(extract_key_from_png(stego, generate_random_secret(32)))
+
+        # 3. Tamper-Evident Hash-Chained Audit Log + CSV/HTML export
+        log = HashChainedAuditLog(os.path.join(self.tmp.name, "audit.json"))
+        log.append("UNLOCK_SUCCESS", host="HOST-001")
+        log.append("VERACRYPT_MOUNTED", targets=["X:"])
+        ok, _ = log.verify_chain()
+        self.assertTrue(ok)
+        csv_path = log.export_csv(os.path.join(self.tmp.name, "audit.csv"))
+        html_path = log.export_html(os.path.join(self.tmp.name, "audit.html"))
+        self.assertTrue(os.path.isfile(csv_path) and os.path.isfile(html_path))
+        # Tamper entry #0 -> verify_chain MUST detect it
+        entries = log.load_entries()
+        entries[0]["event"] = "TAMPERED_EVENT"
+        with open(log.log_path, "w", encoding="utf-8") as fh:
+            json.dump(entries, fh)
+        ok_after, _ = log.verify_chain()
+        self.assertFalse(ok_after)
+
+        # 4. Auto-Encrypt & Auto-Decrypt Selected PC Folders
+        priv_dir = os.path.join(self.tmp.name, "private_docs")
+        os.makedirs(priv_dir, exist_ok=True)
+        doc_path = os.path.join(priv_dir, "taxes.txt")
+        with open(doc_path, "wb") as fh:
+            fh.write(b"Top secret tax record")
+        fg = FolderGuard(self.store.master_secret)
+        n_enc, _ = fg.lock_folder(priv_dir)
+        self.assertEqual(n_enc, 1)
+        self.assertFalse(os.path.exists(doc_path))
+        self.assertTrue(os.path.exists(doc_path + ".usbkey_enc"))
+        n_dec, _ = fg.unlock_folder(priv_dir)
+        self.assertEqual(n_dec, 1)
+        with open(doc_path, "rb") as fh:
+            self.assertEqual(fh.read(), b"Top secret tax record")
+
+        # 5. BadUSB & Rogue Device Guard
+        guard = BadUSBGuard(self.store)
+        kb = USBFingerprint("046d", "c52b", "Logitech Receiver")
+        rogue = USBFingerprint("1337", "dead", "Rubber Ducky HID")
+        guard.snapshot_trusted_baseline([kb])
+        self.assertEqual(guard.detect_rogue_devices([kb], is_locked=True), [])
+        detected = guard.detect_rogue_devices([kb, rogue], is_locked=True)
+        self.assertEqual(len(detected), 1)
+        self.assertEqual(detected[0].vid_pid, "1337:dead")
+
 
 if __name__ == "__main__":
     unittest.main()
