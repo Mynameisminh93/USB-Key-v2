@@ -719,6 +719,66 @@ class TestUSBKeyV2(unittest.TestCase):
         self.assertEqual(run_cli(["status"], store=self.store), 0)
         self.assertEqual(run_cli(["audit-passwords", os.path.join(self.tmp.name, "audit_vault")], store=self.store), 0)
 
+    def test_v26_decoy_scheduler_and_qr_transfer(self) -> None:
+        from datetime import datetime, timedelta, timezone
+        from usbkey_core.decoy_vault import DecoyVaultManager
+        from usbkey_core.drive_storage import calculate_drive_allocation, initialize_drive_layout
+        from usbkey_core.qr_transfer import build_otpauth_uri, export_offline_qr_html
+        from usbkey_core.scheduler import BackupAndRotationScheduler
+
+        # 1. Decoy / Plausible-Deniability Vault
+        self.store.set_pin_record(hash_pin("111222"))
+        real_dir = os.path.join(self.tmp.name, "real_vault_dir")
+        decoy_mgr = DecoyVaultManager(self.store, real_dir)
+        decoy_mgr.configure_decoy_pin("333444")
+
+        kind_decoy, v_decoy = decoy_mgr.resolve_vault_for_pin("333444", real_dir)
+        self.assertEqual(kind_decoy, "decoy")
+        self.assertGreaterEqual(len(v_decoy.list_entries()), 3)
+
+        kind_real, _v_real = decoy_mgr.resolve_vault_for_pin("111222", real_dir)
+        self.assertEqual(kind_real, "real")
+
+        with self.assertRaises(PermissionError):
+            decoy_mgr.resolve_vault_for_pin("999999", real_dir)
+
+        # 2. Scheduled Auto-Backup & Key Rotation Reminder
+        usb_dir = os.path.join(self.tmp.name, "sched_usb")
+        os.makedirs(usb_dir, exist_ok=True)
+        paths = initialize_drive_layout(calculate_drive_allocation(usb_dir, 16))
+        with open(os.path.join(paths["keys"], "k.bin"), "wb") as fh:
+            fh.write(b"keydata")
+
+        sched = BackupAndRotationScheduler(self.store)
+        t0 = datetime.now(timezone.utc)
+        sched.configure(backup_interval_hours=24, key_rotation_days=90)
+        self.assertTrue(sched.is_backup_due(now=t0))
+        ran, _msg = sched.run_due_backup(usb_dir, now=t0)
+        self.assertTrue(ran)
+        self.assertFalse(sched.is_backup_due(now=t0 + timedelta(hours=2)))
+        self.assertTrue(sched.is_backup_due(now=t0 + timedelta(hours=25)))
+
+        due_now, _ = sched.is_key_rotation_due(now=t0 + timedelta(days=10))
+        self.assertFalse(due_now)
+        due_later, days = sched.is_key_rotation_due(now=t0 + timedelta(days=95))
+        self.assertTrue(due_later)
+        self.assertGreaterEqual(days, 90)
+
+        # 3. Offline Encrypted QR Code Transfer
+        uri = build_otpauth_uri("Facebook", "user@example.com", "GEZDGNBVGY3TQOJQ")
+        self.assertTrue(uri.startswith("otpauth://totp/"))
+        qr_html = export_offline_qr_html(
+            "Facebook 2FA QR",
+            uri,
+            os.path.join(self.tmp.name, "fb_qr.html"),
+            encrypt_with_master=self.store.master_secret,
+        )
+        self.assertTrue(os.path.isfile(qr_html))
+        with open(qr_html, "r", encoding="utf-8") as fh:
+            content = fh.read()
+            self.assertIn("<svg", content)
+            self.assertIn("Encrypted", content)
+
 
 if __name__ == "__main__":
     unittest.main()

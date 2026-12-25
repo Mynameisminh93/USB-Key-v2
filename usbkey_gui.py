@@ -120,18 +120,21 @@ class USBKeyDashboard(tk.Tk):
         self.tab_vault = tk.Frame(self.notebook)
         self.tab_keys = tk.Frame(self.notebook)
         self.tab_security = tk.Frame(self.notebook)
+        self.tab_tools = tk.Frame(self.notebook)
 
         self.notebook.add(self.tab_devices, text=self.tr.t("tab_devices"))
         self.notebook.add(self.tab_storage, text=self.tr.t("tab_storage"))
         self.notebook.add(self.tab_vault, text=self.tr.t("tab_vault"))
         self.notebook.add(self.tab_keys, text=self.tr.t("tab_keys"))
         self.notebook.add(self.tab_security, text=self.tr.t("tab_security"))
+        self.notebook.add(self.tab_tools, text="  Advanced Tools  ")
 
         self._build_devices_tab()
         self._build_storage_tab()
         self._build_vault_tab()
         self._build_keys_tab()
         self._build_security_tab()
+        self._build_tools_tab()
 
     # --- Tab 1: Devices & M-of-N Quorum ---
     def _build_devices_tab(self) -> None:
@@ -249,6 +252,138 @@ class USBKeyDashboard(tk.Tk):
         self.log_text = tk.Text(self.tab_security, height=20, font=("Courier", 9), state="disabled")
         self.log_text.pack(fill="both", expand=True, padx=12, pady=(0, 12))
 
+    # --- Tab 6: Advanced Tools (v2.3 - v2.6) ---
+    def _build_tools_tab(self) -> None:
+        grid = tk.Frame(self.tab_tools)
+        grid.pack(fill="both", expand=True, padx=16, pady=16)
+
+        tools = [
+            ("10 Host PCs — View Current PC ID", self._tool_host_id, "#2f81f7"),
+            ("Shamir Secret Sharing (Split 3-of-5)", self._tool_shamir_split, "#2ea043"),
+            ("PNG Steganography — Hide Key in Image", self._tool_stego_hide, "#2f81f7"),
+            ("Crypto Wallet Seed Vault — Add Seed", self._tool_add_seed, "#d29922"),
+            ("USB Drive Health & Bad-Block Check", self._tool_drive_health, "#2ea043"),
+            ("Password Strength & Reuse Auditor", self._tool_audit_passwords, "#2f81f7"),
+            ("Hardware File Signer — Sign File", self._tool_sign_file, "#2ea043"),
+            ("Decoy PIN (Plausible Deniability)", self._tool_set_decoy_pin, "#da3633"),
+            ("Schedule Auto-Backup & Key Rotation", self._tool_schedule_backup, "#2f81f7"),
+            ("Offline Encrypted QR Transfer (.html)", self._tool_export_qr, "#d29922"),
+        ]
+        for idx, (label, cmd, color) in enumerate(tools):
+            r, c = divmod(idx, 2)
+            tk.Button(
+                grid,
+                text=label,
+                command=cmd,
+                bg=color,
+                fg="white",
+                relief="flat",
+                font=("Helvetica", 10, "bold"),
+                padx=14,
+                pady=12,
+                width=38,
+            ).grid(row=r, column=c, padx=10, pady=8, sticky="ew")
+        grid.columnconfigure(0, weight=1)
+        grid.columnconfigure(1, weight=1)
+
+    def _tool_host_id(self) -> None:
+        from usbkey_core.host_devices import get_current_host_identity
+        h = get_current_host_identity()
+        messagebox.showinfo("Current Host PC Identity", f"Host ID: {h.host_id}\nHostname: {h.hostname}\nModel: {h.model}\nOS: {h.os_name}")
+
+    def _tool_shamir_split(self) -> None:
+        from usbkey_core.shamir import split_secret
+        secret = simpledialog.askstring("Shamir SSS", "Enter secret or recovery code to split (3-of-5):", show="*", parent=self)
+        if not secret:
+            return
+        shares = split_secret(secret.encode("utf-8"), threshold=3, total_shares=5)
+        messagebox.showinfo("Shamir 3-of-5 Shares", "Store each share separately (any 3 reconstruct):\n\n" + "\n".join(shares))
+
+    def _tool_stego_hide(self) -> None:
+        from usbkey_core.stego import create_minimal_png, embed_key_in_png
+        out = filedialog.asksaveasfilename(defaultextension=".png", initialfile="photo_key.png", title="Save Stego PNG Keyfile")
+        if not out:
+            return
+        cover = out + ".cover.tmp"
+        with open(cover, "wb") as fh:
+            fh.write(create_minimal_png(64, 64))
+        try:
+            embed_key_in_png(cover, out, self.store.master_secret, f"USBKEY-STEGO|{self.store.device_count()}")
+            messagebox.showinfo("Steganography Ready", f"Hidden encrypted keyfile embedded in valid PNG:\n{out}")
+        finally:
+            if os.path.exists(cover):
+                os.remove(cover)
+
+    def _tool_add_seed(self) -> None:
+        from usbkey_core.seed_notes import SeedAndNotesVault
+        wallet = simpledialog.askstring("Wallet Name", "Crypto wallet label (e.g. Ledger Main):", parent=self)
+        if not wallet:
+            return
+        phrase = simpledialog.askstring("Seed Phrase", "Enter 12 or 24-word recovery phrase:", show="*", parent=self)
+        if not phrase:
+            return
+        try:
+            sn = SeedAndNotesVault(self.vault_dir_var.get().strip(), self.store.master_secret)
+            rec = sn.add_seed_phrase(wallet, phrase)
+            messagebox.showinfo("Seed Saved", f"Encrypted seed saved.\nMasked preview: {rec['masked_preview']}")
+        except ValueError as exc:
+            messagebox.showerror("Invalid Seed", str(exc))
+
+    def _tool_drive_health(self) -> None:
+        from usbkey_core.drive_health import inspect_drive_health
+        d = filedialog.askdirectory(title="Select USB Drive to Inspect")
+        if not d:
+            return
+        rep = inspect_drive_health(d)
+        warns = "\n".join(rep.warnings) if rep.warnings else "None"
+        messagebox.showinfo("USB Drive Health", f"Status: {rep.status}\nTotal: {rep.total_gb} GB | Free: {rep.free_gb} GB\nWrite/Read SHA-256 Verified: {rep.write_read_verified}\nWarnings: {warns}")
+
+    def _tool_audit_passwords(self) -> None:
+        from usbkey_core.password_audit import audit_password_vault
+        rep = audit_password_vault(self._pw_vault())
+        details = "\n".join(rep.findings) if rep.findings else "No issues found!"
+        messagebox.showinfo("Password Vault Audit", f"Security Score: {rep.score}/100 ({rep.total_entries} entries)\n\n{details}")
+
+    def _tool_sign_file(self) -> None:
+        from usbkey_core.file_signer import sign_file
+        path = filedialog.askopenfilename(title="Select File to Sign")
+        if not path:
+            return
+        sig_path, rec = sign_file(path, self.store.master_secret, "USB-KEY-DASHBOARD")
+        messagebox.showinfo("File Signed", f"Signature saved:\n{sig_path}\nSHA-256: {rec['sha256'][:24]}...")
+
+    def _tool_set_decoy_pin(self) -> None:
+        from usbkey_core.decoy_vault import DecoyVaultManager
+        pin = simpledialog.askstring("Decoy PIN", "Enter 6+ char Decoy PIN (opens believable fake vault):", show="*", parent=self)
+        if not pin:
+            return
+        DecoyVaultManager(self.store, self.vault_dir_var.get().strip()).configure_decoy_pin(pin)
+        self.refresh_log()
+        messagebox.showinfo("Decoy Vault Ready", "Decoy PIN configured with realistic dummy vault entries.")
+
+    def _tool_schedule_backup(self) -> None:
+        from usbkey_core.scheduler import BackupAndRotationScheduler
+        hrs = simpledialog.askinteger("Auto-Backup Interval", "Backup interval in hours (e.g. 24 = daily, 168 = weekly):", initialvalue=24, minvalue=1, parent=self)
+        if not hrs:
+            return
+        days = simpledialog.askinteger("Key Rotation Reminder", "Remind to rotate 256-char keys every X days:", initialvalue=90, minvalue=7, parent=self)
+        if not days:
+            return
+        BackupAndRotationScheduler(self.store).configure(backup_interval_hours=hrs, key_rotation_days=days)
+        self.refresh_log()
+        messagebox.showinfo("Scheduler Saved", f"Auto-backup every {hrs}h; key rotation reminder every {days} days.")
+
+    def _tool_export_qr(self) -> None:
+        from usbkey_core.qr_transfer import export_offline_qr_html
+        secret = simpledialog.askstring("Offline QR Transfer", "Enter TOTP URI, Shamir share, or short secret:", show="*", parent=self)
+        if not secret:
+            return
+        out = filedialog.asksaveasfilename(defaultextension=".html", initialfile="USBKey_QR_Transfer.html", title="Save Offline QR HTML")
+        if not out:
+            return
+        export_offline_qr_html("USB-Key Offline QR Transfer", secret, out, encrypt_with_master=self.store.master_secret)
+        messagebox.showinfo("QR Exported", f"Air-gapped encrypted QR page saved to:\n{out}")
+
     # --- Theme & Language ---
     def _apply_theme(self) -> None:
         bg, fg = self._c("bg"), self._c("fg")
@@ -256,7 +391,7 @@ class USBKeyDashboard(tk.Tk):
         self.header.configure(bg=bg)
         self.title_lbl.configure(bg=bg, fg=fg)
         self.status_lbl.configure(bg=bg, fg=self._c("muted"))
-        for tab in (self.tab_devices, self.tab_storage, self.tab_vault, self.tab_keys, self.tab_security):
+        for tab in (self.tab_devices, self.tab_storage, self.tab_vault, self.tab_keys, self.tab_security, self.tab_tools):
             tab.configure(bg=bg)
         self.storage_canvas.configure(bg=self._c("panel"))
         self.storage_summary.configure(bg=bg, fg=fg)
