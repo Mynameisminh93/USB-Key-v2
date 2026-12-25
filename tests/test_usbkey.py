@@ -660,6 +660,65 @@ class TestUSBKeyV2(unittest.TestCase):
         self.assertEqual(len(detected), 1)
         self.assertEqual(detected[0].vid_pid, "1337:dead")
 
+    def test_v25_cloner_audit_deadman_signer_and_cli(self) -> None:
+        from datetime import datetime, timedelta, timezone
+        from usbkey_cli import run_cli
+        from usbkey_core.deadman import DeadManSwitch
+        from usbkey_core.drive_storage import calculate_drive_allocation, initialize_drive_layout
+        from usbkey_core.file_signer import sign_file, verify_file_signature
+        from usbkey_core.password_audit import audit_password_vault
+        from usbkey_core.usb_cloner import USBCloner
+        from usbkey_core.vault_locker import PasswordVault
+
+        # 1. Encrypted USB-to-USB Backup Cloning (with rebound hardware HMAC)
+        src_usb = self._make_usb(30)
+        dst_usb = self._make_usb(31)
+        self.engine.enroll_device(src_usb, is_unlocked=True, hold_timer=self._completed_hold_timer())
+        initialize_drive_layout(calculate_drive_allocation(src_usb.mount_point, 16))
+        cloner = USBCloner(self.store)
+        copied, checksums = cloner.clone_to_backup_usb(src_usb, dst_usb)
+        self.assertGreaterEqual(copied, 1)
+        self.assertIn("storage_layout.json", checksums)
+        # Backup USB verifies cleanly on its own hardware ID (not flagged as cloned attack!)
+        self.assertEqual(self.engine.verify_device(dst_usb).status, VerificationStatus.VALID)
+
+        # 2. Password Strength, Reuse & Entropy Auditor
+        pv = PasswordVault(os.path.join(self.tmp.name, "audit_vault"), self.store.master_secret)
+        pv.add_entry("site-a.com", "u1", "password")       # weak
+        pv.add_entry("site-b.com", "u2", "ReusedStr0ng!99")
+        pv.add_entry("site-c.com", "u3", "ReusedStr0ng!99")  # reused
+        report = audit_password_vault(pv)
+        self.assertIn("site-a.com", report.weak_sites)
+        self.assertIn("site-b.com", report.reused_sites)
+        self.assertLess(report.score, 100)
+
+        # 3. Dead Man's Switch
+        dm = DeadManSwitch(self.store)
+        dm.configure(max_days_without_checkin=30)
+        t0 = datetime.now(timezone.utc)
+        dm.checkin(now=t0)
+        trig_early, _ = dm.evaluate(now=t0 + timedelta(days=10))
+        self.assertFalse(trig_early)
+        trig_late, _ = dm.evaluate(now=t0 + timedelta(days=31))
+        self.assertTrue(trig_late)
+
+        # 4. Hardware-Bound File Signing & Verification
+        doc = os.path.join(self.tmp.name, "contract.pdf")
+        with open(doc, "wb") as fh:
+            fh.write(b"%PDF-1.7 signed contract content")
+        sig_path, _rec = sign_file(doc, self.store.master_secret, src_usb.device_id)
+        ok, _ = verify_file_signature(doc, sig_path, self.store.master_secret)
+        self.assertTrue(ok)
+        # Modifying file breaks signature
+        with open(doc, "ab") as fh:
+            fh.write(b"tampered")
+        ok2, _ = verify_file_signature(doc, sig_path, self.store.master_secret)
+        self.assertFalse(ok2)
+
+        # 5. Power CLI commands
+        self.assertEqual(run_cli(["status"], store=self.store), 0)
+        self.assertEqual(run_cli(["audit-passwords", os.path.join(self.tmp.name, "audit_vault")], store=self.store), 0)
+
 
 if __name__ == "__main__":
     unittest.main()
