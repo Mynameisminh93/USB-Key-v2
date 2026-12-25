@@ -485,6 +485,80 @@ class TestUSBKeyV2(unittest.TestCase):
         self.assertTrue(verify_file_sha256(sample, digest))
         self.assertFalse(verify_file_sha256(sample, "0" * 64))
 
+    def test_v23_browser_bridge_seeds_wipe_cloud_and_health(self) -> None:
+        import io
+        from usbkey_core.browser_bridge import (
+            BrowserBridgeHandler,
+            build_native_host_manifest,
+            encode_native_message,
+            read_native_message,
+        )
+        from usbkey_core.cloud_backup import CloudBackupManager
+        from usbkey_core.drive_health import inspect_drive_health
+        from usbkey_core.drive_storage import calculate_drive_allocation
+        from usbkey_core.panic_wipe import PanicWipeManager
+        from usbkey_core.seed_notes import SeedAndNotesVault, mask_seed_phrase
+
+        # 1. Browser Native Messaging framing & credential lookup
+        encoded = encode_native_message({"action": "ping"})
+        decoded = read_native_message(io.BytesIO(encoded))
+        self.assertEqual(decoded, {"action": "ping"})
+
+        store_data = os.path.join(self.tmp.name, "bridge_data")
+        handler = BrowserBridgeHandler(self.store, store_data_dir=store_data)
+        self.assertTrue(handler.handle({"action": "ping"})["ok"])
+        handler.pw_vault.add_entry("github.com", "dev", "MySecret123")
+        listed = handler.handle({"action": "list_credentials", "domain": "github.com"})
+        self.assertEqual(len(listed["credentials"]), 1)
+        manifest = build_native_host_manifest("/usr/bin/usbkey", browser="firefox")
+        self.assertIn("allowed_extensions", manifest)
+
+        # 2. Crypto Seed Phrase & Private Notes Vault
+        sn = SeedAndNotesVault(store_data, self.store.master_secret)
+        phrase = "abandon ability able about above absent absorb abstract absurd abuse access accident"
+        self.assertTrue(mask_seed_phrase(phrase).startswith("abandon ••••"))
+        srec = sn.add_seed_phrase("Ledger Main", phrase, chain="BTC/ETH")
+        self.assertEqual(sn.reveal_item(srec["item_id"]), phrase)
+        with self.assertRaises(ValueError):
+            sn.add_seed_phrase("Bad Wallet", "only three words")
+
+        # 3. Panic Wipe / Secure Shred
+        usb = self._make_usb(20)
+        self.engine.enroll_device(usb, is_unlocked=True, hold_timer=self._completed_hold_timer())
+        wipe = PanicWipeManager(self.store)
+        wipe.set_wipe_pin("777666")
+        self.assertTrue(wipe.is_wipe_pin("777666"))
+        wipe.set_attack_wipe_threshold(2)
+        self.assertFalse(wipe.record_attack_and_check_wipe())
+        self.assertTrue(wipe.record_attack_and_check_wipe())
+        shredded = wipe.execute_panic_wipe(usb.mount_point, reason="test_wipe")
+        self.assertTrue(len(shredded) >= 1)
+        self.assertFalse(os.path.exists(usb.keyfile_path))
+
+        # 4. Zero-Knowledge Cloud Backup Export & Restore
+        src_backup = os.path.join(self.tmp.name, "zk_src")
+        os.makedirs(src_backup, exist_ok=True)
+        with open(os.path.join(src_backup, "key1.dat"), "wb") as fh:
+            fh.write(b"super-secret-key-material")
+        cb = CloudBackupManager(self.store)
+        blob = cb.create_encrypted_snapshot(src_backup)
+        dst_backup = os.path.join(self.tmp.name, "zk_dst")
+        restored_count = cb.restore_encrypted_snapshot(blob, dst_backup)
+        self.assertEqual(restored_count, 1)
+        with open(os.path.join(dst_backup, "key1.dat"), "rb") as fh:
+            self.assertEqual(fh.read(), b"super-secret-key-material")
+
+        # 5. USB Drive Health & Write/Read Integrity Probe
+        health_dir = os.path.join(self.tmp.name, "health_usb")
+        os.makedirs(health_dir, exist_ok=True)
+        report = inspect_drive_health(health_dir, probe_bytes=4096)
+        self.assertTrue(report.write_read_verified)
+        self.assertIn(report.status, ("OK", "WARNING"))
+        # Unrealistically huge expected allocation triggers counterfeit/capacity warning
+        huge_alloc = calculate_drive_allocation(health_dir, 999999)
+        warn_report = inspect_drive_health(health_dir, expected_allocation=huge_alloc, probe_bytes=1024)
+        self.assertTrue(any("Reported capacity" in w for w in warn_report.warnings))
+
 
 if __name__ == "__main__":
     unittest.main()

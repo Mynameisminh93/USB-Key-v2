@@ -1,0 +1,11 @@
+{
+  "manifest_version": 3,
+  "name": "USB-Key Vault Autofill",
+  "version": "2.3.0",
+  "description": "Autofill logins and TOTP codes directly from your hardware-bound USB-Key vault.",
+  "permissions": ["nativeMessaging", "activeTab", "scripting"],
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "USB-Key Vault"
+  }
+}

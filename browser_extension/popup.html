@@ -1,0 +1,20 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>USB-Key Vault</title>
+<style>
+  body { width: 320px; font-family: system-ui, sans-serif; background: #161922; color: #eef1f6; margin: 0; padding: 12px; }
+  h3 { margin: 0 0 8px 0; font-size: 14px; }
+  .item { background: #1f2430; border-radius: 6px; padding: 8px; margin-bottom: 6px; display: flex; justify-content: space-between; align-items: center; }
+  button { background: #2ea043; color: #fff; border: none; border-radius: 4px; padding: 5px 10px; cursor: pointer; font-size: 12px; }
+  #status { font-size: 12px; color: #9aa4b8; margin-bottom: 8px; }
+</style>
+</head>
+<body>
+  <h3>USB-Key Hardware Vault</h3>
+  <div id="status">Connecting to native bridge...</div>
+  <div id="list"></div>
+  <script src="popup.js"></script>
+</body>
+</html>

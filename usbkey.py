@@ -25,6 +25,7 @@ from usbkey_core.auth_providers import BiometricProvider
 from usbkey_core.automount import AutoMountManager
 from usbkey_core.fido_ssh import SSHKeyAgentBridge
 from usbkey_core.hardening import DuressPinManager, InactivityWatchdog
+from usbkey_core.panic_wipe import PanicWipeManager
 from usbkey_core.platform_usb import USBDevice, list_usb_devices, lock_workstation
 from usbkey_core.security import SecurityEngine, VerificationStatus
 from usbkey_core.storage import ConfigStore
@@ -51,6 +52,7 @@ class USBKeyMonitor:
         self.automount = AutoMountManager(self.store)
         self.alerts = AlertDispatcher(self.store)
         self.duress = DuressPinManager(self.store)
+        self.panic_wipe = PanicWipeManager(self.store)
         self.watchdog = InactivityWatchdog(
             timeout_seconds=idle_timeout_seconds or float(self.store.data.get("idle_timeout_seconds", 0.0))
         )
@@ -97,6 +99,10 @@ class USBKeyMonitor:
         from usbkey_core.ui import prompt_unlock_dialog
 
         def on_pin(pin: str):
+            if self.panic_wipe.is_wipe_pin(pin):
+                self.panic_wipe.execute_panic_wipe(device.mount_point, reason="wipe_pin_entered")
+                self._lockdown("Wipe PIN entered — sensitive USB files shredded.", device_id=device.device_id, alert=True)
+                return False, "Session locked.", True
             if self.duress.is_duress_pin(pin):
                 self.store.log_event("DURESS_PIN_ENTERED", device_id=device.device_id)
                 self.store.save()
